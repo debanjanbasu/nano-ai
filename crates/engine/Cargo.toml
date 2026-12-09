@@ -1,0 +1,28 @@
+[package]
+name = "nano-engine"
+version = "0.1.0"
+description = "Yowie-2B multimodal, LT2-looping, 1M-context NVMe QSA, System One & MRL inference engine for Apple Silicon"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nano-metal = { path = "../metal" }
+bytemuck.workspace = true
+half.workspace = true
+image.workspace = true
+memmap2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+regex-syntax.workspace = true
+unicode-normalization-alignments.workspace = true
+zstd.workspace = true
+tokio.workspace = true
+

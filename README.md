@@ -1,0 +1,103 @@
+# nano-ai (`Yowie-2B`)
+
+Native Rust and Metal 4 inference engine for **`Yowie-2B`** — an Apache-2.0 single-file multimodal model (24-layer hybrid language backbone + native 1-layer MTP speculative drafter + lazy 24-layer Vision Tower + single-pass System One + multimodal embeddings + embedded 248K tokenizer) running natively on Apple Silicon Macs and iPhones/iPads.
+
+Targets macOS / iOS 27.2+ (Xcode 27.2+ SDKs), Metal 4 (`MSL 4.1`), Swift 6, and Apple7-family GPUs or newer (A14 / M1 and later; verified on Apple M2 16 GB and physical iPhone SE 3rd gen A15 4 GB).
+
+## Architecture & Optimizations
+
+1. **Unified Single-File Zstd-22 Container (`PRGRN\0\0\x02`, `1,108.43 MiB`)**
+   - One file (`models/yowie-2b/yowie-2b.bin`) bundles independently Zstd-22 (`zstd_col_delta` ZigZag bit-planes + 8 MiB parallel frames) lazy-loadable regions plus the compact `MCTOK` 248,320-token BPE tokenizer (`6.5 MiB`):
+     - **Region `"lm"` (`1,045.6 MiB` raw):** 24-layer hybrid backbone (18 Gated DeltaNet recurrent layers + 6 full GQA attention layers) quantized with layer-by-layer **AWQ + Cholesky GPTQ `INT4_G64`** + 2-iteration WLS `INT4_G64` tied `embed_tokens` / `lm_head`, bundled with the **native 1-layer Multi-Token Prediction (MTP) drafter**.
+     - **Region `"vision"` (`155.1 MiB` raw, automatic lazy load + immediate eviction):** 24-layer ViT + 2×2 spatial merger + MGVB (`≤ 512` visual tokens), quantized to `INT3_G64` (`2+1` bit-plane 3-bit) with **0 MiB RAM** resident during text inference (`vision_loaded: false`).
+     - **Optional Region `"aux"` (lazy-loaded when bundled):** Swappable BF16 System One `LoRA` adapter and auxiliary heads when needed; by default System One uses zero-overhead single-pass native `lm_head` logit readout (`0` output tokens, order-invariant across options).
+
+2. **Zero-Knob Defaults: Maximum Thinking & 1,048,576-Token (1M) Context**
+   - **Always-On Maximum Thinking (`DEFAULT_CHAT_MAX_TOKENS = 32,768`):** Native `<think>...</think>` reasoning runs uninterrupted on all devices, paired with DRY-C verbatim-loop detection and boundary-aligned `</think>` closing when thinking spirals or finite token budgets are reached.
+   - **Full 1M Context via NVMe QSA Overflow:** Canvas 3D M-RoPE + Dynamic YaRN scaling + Hadamard-256 rotated Q4/Q8/F16 hot KV cache in unified RAM (`32K` hot on Mac, `4K` hot on 4 GB iPhone) spilling older 64-token pages to NVMe via `MTLIOCommandQueue` + `F_NOCACHE` with RAM-resident INT8 page centroids for top-K sparse DMA retrieval up to **`1,048,576` tokens**.
+   - **Native MTP Speculative Decoding:** Lossless Leviathan rejection sampling verifying 2 chained MTP drafts (`T = 3` fused `int4_mv_3`, `int4_mv3_3`, `int4_mv_gdn_3`, `int4_mv_swiglu_3` kernels, with `int4_mv_4` ready for 4-row batches and fused K/V-only MTP prefill), seamlessly falling back to adaptive N-gram speculation during spilled long contexts.
+
+3. **All Apple Silicon Compute Units**
+   - **Metal 4 GPU + MPP:** Bandwidth-bound 1–4 row `INT4_G64` / `INT3_G64` SIMD matvecs (`int4_mv*`, `int3_mv*`), `simdgroup_float8x8` wide tiles, GQA split-K flash attention (`mc_attn_decode` / `mc_attn_flash`), and Metal Performance Primitives `matmul2d` (`shaders/mpp.metal`) for wide prefill GEMMs.
+   - **Apple Neural Engine (`AppleNeuralEngine.framework`):** Background-compiled fp16 MIL FFN offload (`ffn256`, `ffn512`, `2048 → 6144 → 2048` SwiGLU) using zero-copy `IOSurface` + `MTLSharedEvent` handoffs, auto-calibrated for both accuracy (`rel_err ≤ 0.01`) and speed against the GPU.
+   - **CPU NEON & NVMe DMA:** Parallel Zstd-22 frame decoding + NEON `VLD4`/`VST4` byte-plane unshuffle, single-allocation vocabulary un-transpose, and asynchronous `MTLIOCommandQueue` page transfers.
+
+## Verified Performance & Benchmarks
+
+### Hardware Throughput & Footprint (`models/yowie-2b/yowie-2b.bin`, `1,108.43 MiB`)
+
+| Device | Prefill | Decode (Native MTP) | Memory (Steady / Peak) | Vision RAM (Text) | ANE |
+| --- | --- | --- | --- | --- | --- |
+| **Apple M2 (16 GB)** | `1,499 tok/s` | `104.2 tok/s` plain / `109.6 tok/s` Rust | ~1.30 GiB | `0 MiB` (`vision_loaded: false`) | Enabled |
+| **iPhone SE 3 (A15, 4 GB)** | `337.6 tok/s` | **`44.4 tok/s`** (`59/71` MTP accepted) | `1,269 MiB` / **`1,343 MiB`** | `0 MiB` (`vision_loaded: false`) | Enabled |
+
+### Quality Benchmarks (`scripts/bench.py`, `--max-tokens 2048`, Zstd-22 AWQ+GPTQ `1,108.43 MiB`)
+
+| Benchmark | `Yowie-2B` (`1,108.43 MiB`) |
+| --- | --- |
+| **MultiPL-E Rust (`rustc` pass@1 / verified@2)** | **5/10 (50.0%) / 6/10 (60.0%)** |
+| **MultiPL-E TypeScript (Node pass@1)** | **9/10 (90.0%)** |
+| **SWE-bench Verified Fault Localization** | **12/12 (100.0%)** |
+| **GSM8K** | **8/10 (80.0%)** |
+| **MATH-500** | **5/10 (50.0%)** |
+| **GPQA-Diamond** | **1/10 (10.0%)** |
+| **MMLU-Pro (10-way)** | **2/10 (20.0%)** |
+| **Financial Multimodal System One** (invoice / receipt / bank transfer / utility bill) | **4/4 (100.0%, 99.5–99.99% confidence, order-invariant)** |
+
+## Workspace Layout
+
+```text
+crates/
+  metal/     Metal 4 context, residency set, command batches, compiled shaders, NVMe QSA KV, LoRA, ANE client
+  engine/    PRGRN single-file converter & parallel Zstd-22 reader, INT4/INT3 quantizer, 24L hybrid + MTP engine,
+             lazy Vision + MGVB encoder, single-pass System One, embeddings, adaptive N-gram drafter, MCTOK tokenizer
+  cli/       Async Tokio CLI (`chat`, `systemone`, `embed`, `convert`, `bench`) & OpenAI HTTP server (`serve`)
+  ios/       Static library (`aarch64-apple-ios`) bridging `NanoEngine` into Swift 6
+shaders/     Metal 4 shaders (`ops.metal`, `projection.metal`, `sampling.metal`, `vision.metal`, `mpp.metal`, `ane.metal`, `lora.metal`)
+scripts/     Benchmark suite (`bench.py`), offline AWQ+GPTQ quantizer (`quantize.py`), Rust stdlib extractor (`extract_rust_nightly.py`)
+ios/         SwiftUI & headless benchmark app (`./ios/test-device.sh`)
+models/      Unified single-file Zstd-22 artifact (`models/yowie-2b/yowie-2b.bin`)
+```
+
+## Building & Running
+
+```bash
+# Run workspace tests and strict clippy checks
+cargo test --workspace --offline
+cargo clippy --workspace --all-targets --offline -- -D warnings
+
+# Build release CLI/server
+cargo build --release -p nano-ai --offline
+
+# Pack unified single-file Zstd-22 artifact (with optional AWQ+GPTQ safetensors & System One LoRA)
+./target/release/nano-ai convert \
+  --src /path/to/checkpoint \
+  --prequant /path/to/awq_gptq.safetensors \
+  --out models/yowie-2b/yowie-2b.bin
+
+# Chat (text or image; maximum thinking & 1M context enabled automatically; vision auto-evicts after image turn)
+./target/release/nano-ai chat "Write a Rust binary search."
+./target/release/nano-ai chat --image invoice.png "Extract the gross total."
+
+# System One structured classification / scoring (text or multimodal, single-pass 0 output tokens)
+./target/release/nano-ai systemone --image invoice.png @request.json
+
+# Multimodal embeddings (L2-normalized)
+./target/release/nano-ai embed "Async Rust Metal 4 runtime"
+
+# Local OpenAI-compatible HTTP server (/v1/chat/completions, /v1/systemone, /v1/embeddings, /health)
+./target/release/nano-ai serve --port 8080
+
+# Built-in hardware benchmark
+./target/release/nano-ai bench --max-tokens 256
+
+# Full quality benchmark suite
+uv run --with datasets python3 scripts/bench.py --model models/yowie-2b/yowie-2b.bin
+
+# Build, deploy, and benchmark on an attached iPhone via devicectl
+./ios/test-device.sh
+```
+
+## License
+
+Dual-licensed under Apache-2.0 or MIT (`LICENSE-APACHE`, `LICENSE-MIT`). `Yowie-2B` uses Apache-2.0 weights.

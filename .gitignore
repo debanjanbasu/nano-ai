@@ -1,0 +1,8 @@
+/target/
+/.scratch/
+/cache/
+/.amp/
+*.DS_Store
+__pycache__/
+*.pyc
+.prompt-cache/
