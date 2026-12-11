@@ -131,7 +131,9 @@ fn replace_latex_macros(input: &str) -> String {
         let tail = s.get(pos + 6..).unwrap_or_default();
         let Some(end1) = tail.find('}') else { break };
         let after1 = tail.get(end1 + 1..).unwrap_or_default();
-        let Some(after2) = after1.strip_prefix('{') else { break };
+        let Some(after2) = after1.strip_prefix('{') else {
+            break;
+        };
         let Some(end2) = after2.find('}') else { break };
         let num = tail.get(..end1).unwrap_or_default();
         let den = after2.get(..end2).unwrap_or_default();
@@ -175,6 +177,15 @@ impl TerminalStreamer {
             code_lang: String::new(),
             syntax_set: SyntaxSet::load_defaults_newlines(),
             theme_set: ThemeSet::load_defaults(),
+            write_error: None,
+        }
+    }
+
+    fn note(&mut self, result: std::io::Result<()>) {
+        if let Err(e) = result
+            && self.write_error.is_none()
+        {
+            self.write_error = Some(e);
         }
     }
 
@@ -194,7 +205,10 @@ impl TerminalStreamer {
                 self.code_lang.clear();
                 if is_tty {
                     let border = Style::new().dim().for_stdout();
-                    let _ = self.term.write_line(&format!("{}", border.apply_to("  ╰───")));
+                    self.note(
+                        self.term
+                            .write_line(&format!("{}", border.apply_to("  ╰───"))),
+                    );
                 } else {
                     self.note(self.term.write_line("```"));
                 }
@@ -208,9 +222,10 @@ impl TerminalStreamer {
                         self.code_lang.as_str()
                     };
                     let border = Style::new().dim().for_stdout();
-                    let _ = self
-                        .term
-                        .write_line(&format!("{}", border.apply_to(format!("  ╭─ {label} "))));
+                    self.note(
+                        self.term
+                            .write_line(&format!("{}", border.apply_to(format!("  ╭─ {label} ")))),
+                    );
                 } else {
                     self.note(self.term.write_line(line));
                 }
@@ -335,7 +350,8 @@ pub async fn run_chat(args: &[String]) -> nano_engine::Result<()> {
                 }
             };
             let report = if let Some(bytes) = img_bytes.as_deref() {
-                engine.generate_multimodal_streaming(bytes, &prompt, max_tokens, params, on_piece)?
+                engine
+                    .generate_multimodal_streaming(bytes, &prompt, max_tokens, params, on_piece)?
             } else {
                 let formatted = NanoEngine::format_chat_prompt(&prompt);
                 let ids = engine.encode_text(&formatted)?;
@@ -351,6 +367,15 @@ pub async fn run_chat(args: &[String]) -> nano_engine::Result<()> {
                 if let Err(e) = writeln!(stdout) {
                     *write_error.borrow_mut() = Some(e);
                 }
+            }
+            // A closed pipe (`| head`) is not an error worth a noisy failure: exit quietly.
+            // Other write failures propagate as I/O errors. Generation itself cannot be
+            // aborted from the streaming callback, so it runs to completion with writes
+            // suppressed after the first failure.
+            if let Some(e) = write_error.into_inner()
+                && e.kind() != std::io::ErrorKind::BrokenPipe
+            {
+                return Err(e.into());
             }
             Ok((
                 engine.device_name(),

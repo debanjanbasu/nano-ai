@@ -65,6 +65,28 @@ fn encoding_acceptable(accept_encoding: &str, target: &str) -> bool {
     })
 }
 
+fn encode_json_payload(
+    body: &serde_json::Value,
+    accept_encoding: &str,
+) -> Result<(Vec<u8>, Option<&'static str>), serde_json::Error> {
+    let payload = serde_json::to_vec(body)?;
+    if encoding_acceptable(accept_encoding, "zstd-dict")
+        && let Ok(compressed) = nano_engine::artifact::zstd_compress_with_dict(
+            &payload,
+            nano_engine::artifact::http_zstd_dict(),
+            3,
+        )
+    {
+        return Ok((compressed, Some("zstd-dict")));
+    }
+    if encoding_acceptable(accept_encoding, "zstd")
+        && let Ok(compressed) = nano_engine::artifact::zstd_compress_with_dict(&payload, &[], 3)
+    {
+        return Ok((compressed, Some("zstd")));
+    }
+    Ok((payload, None))
+}
+
 async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
     reader: &mut R,
     buf: &mut String,
@@ -73,9 +95,7 @@ async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
     buf.clear();
     let mut limited = reader.take((MAX_HTTP_HEADER_LINE_BYTES + 1) as u64);
     let n = limited.read_line(buf).await?;
-    if n > MAX_HTTP_HEADER_LINE_BYTES
-        || (n == MAX_HTTP_HEADER_LINE_BYTES && !buf.ends_with('\n'))
-    {
+    if n > MAX_HTTP_HEADER_LINE_BYTES || (n == MAX_HTTP_HEADER_LINE_BYTES && !buf.ends_with('\n')) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "HTTP header line exceeds 8 KiB limit",
@@ -195,9 +215,7 @@ async fn read_http_request<R: tokio::io::AsyncBufRead + Unpin>(
             }
         }
     }
-    if !transfer_encoding.is_empty()
-        && !transfer_encoding.trim().eq_ignore_ascii_case("identity")
-    {
+    if !transfer_encoding.is_empty() && !transfer_encoding.trim().eq_ignore_ascii_case("identity") {
         return Err(reject(
             "400 Bad Request",
             "Transfer-Encoding is not supported; send a Content-Length instead",
@@ -214,9 +232,8 @@ async fn read_http_request<R: tokio::io::AsyncBufRead + Unpin>(
     if content_length > 0 {
         reader.read_exact(&mut body).await?;
     }
-    let body = decode_request_body(body, &content_encoding).map_err(|e| {
-        reject("400 Bad Request", format!("undecodable request body: {e}"))
-    })?;
+    let body = decode_request_body(body, &content_encoding)
+        .map_err(|e| reject("400 Bad Request", format!("undecodable request body: {e}")))?;
     if let Some(host) = host_header.as_deref()
         && !is_allowed_host(host)
     {
@@ -277,10 +294,7 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, &'static str> {
             _ => None,
         }
     }
-    let clean: Vec<u8> = input
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     let mut out = Vec::with_capacity((clean.len() * 3) / 4);
     let mut buf = 0_u32;
     let mut bits = 0_u32;
@@ -312,7 +326,9 @@ fn extract_data_uri_image(url: &str) -> Result<Vec<u8>, &'static str> {
 fn extract_inline_images(v: &serde_json::Value) -> Result<Vec<Vec<u8>>, &'static str> {
     let mut out = Vec::new();
     if let Some(s) = v.get("image") {
-        let url = s.as_str().ok_or("`image` must be a base64 data URI string")?;
+        let url = s
+            .as_str()
+            .ok_or("`image` must be a base64 data URI string")?;
         out.push(extract_data_uri_image(url)?);
     }
     if let Some(arr) = v.get("images").and_then(serde_json::Value::as_array) {
@@ -423,11 +439,23 @@ fn parse_chat_body(body: &[u8]) -> Result<ChatInput, &'static str> {
         params.top_p = p as f32;
     }
 
-    let max_tokens = v
+    let max_tokens = match v
         .get("max_tokens")
         .or_else(|| v.get("max_completion_tokens"))
-        .and_then(serde_json::Value::as_u64)
-        .map_or(DEFAULT_CHAT_MAX_TOKENS, |n| (n as usize).min(MAX_COMPLETION_TOKENS));
+    {
+        None => DEFAULT_CHAT_MAX_TOKENS,
+        Some(val) => {
+            let n = val.as_u64().or_else(|| {
+                val.as_f64()
+                    .filter(|f| f.is_finite() && *f >= 0.0 && f.fract() == 0.0)
+                    .map(|f| f as u64)
+            });
+            let Some(n) = n else {
+                return Err("`max_tokens` must be a non-negative integer");
+            };
+            (n as usize).min(MAX_COMPLETION_TOKENS)
+        }
+    };
     let stream = v
         .get("stream")
         .and_then(serde_json::Value::as_bool)
@@ -452,13 +480,21 @@ fn parse_chat_body(body: &[u8]) -> Result<ChatInput, &'static str> {
 }
 
 fn trim_stops(text: &str, stops: &[String]) -> (String, bool) {
-    stops.iter().filter_map(|s| text.find(s.as_str())).min().map_or_else(
-        || (text.to_owned(), false),
-        |pos| (text.get(..pos).unwrap_or(text).to_owned(), true),
-    )
+    stops
+        .iter()
+        .filter_map(|s| text.find(s.as_str()))
+        .min()
+        .map_or_else(
+            || (text.to_owned(), false),
+            |pos| (text.get(..pos).unwrap_or(text).to_owned(), true),
+        )
 }
 
-fn build_chat_json(content: &str, report: &GenerationReport, finish_reason: &str) -> serde_json::Value {
+fn build_chat_json(
+    content: &str,
+    report: &GenerationReport,
+    finish_reason: &str,
+) -> serde_json::Value {
     let mut msg = serde_json::json!({
         "role": "assistant",
         "content": content,
@@ -551,8 +587,14 @@ async fn handle_request<S: tokio::io::AsyncWrite + Unpin>(
                     serde_json::json!({"status": "error", "message": "internal engine error"})
                 }
             };
-            let _ = write_json_response(stream, "200 OK", &body, &req.accept_encoding, req.keep_alive)
-                .await;
+            let _ = write_json_response(
+                stream,
+                "200 OK",
+                &body,
+                &req.accept_encoding,
+                req.keep_alive,
+            )
+            .await;
         }
         ("GET", "/v1/models") => {
             let body = serde_json::json!({
@@ -563,8 +605,14 @@ async fn handle_request<S: tokio::io::AsyncWrite + Unpin>(
                     "owned_by": "yowie",
                 }],
             });
-            let _ = write_json_response(stream, "200 OK", &body, &req.accept_encoding, req.keep_alive)
-                .await;
+            let _ = write_json_response(
+                stream,
+                "200 OK",
+                &body,
+                &req.accept_encoding,
+                req.keep_alive,
+            )
+            .await;
         }
         ("POST", "/v1/chat/completions") => {
             let input = match parse_chat_body(&req.body) {
@@ -839,8 +887,9 @@ async fn handle_request<S: tokio::io::AsyncWrite + Unpin>(
                     engine_error_body(&e),
                 ),
             };
-            let _ = write_json_response(stream, status, &body, &req.accept_encoding, req.keep_alive)
-                .await;
+            let _ =
+                write_json_response(stream, status, &body, &req.accept_encoding, req.keep_alive)
+                    .await;
         }
         ("POST", "/v1/embeddings") => {
             let Ok(v) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
@@ -913,13 +962,11 @@ async fn handle_request<S: tokio::io::AsyncWrite + Unpin>(
                         }],
                     }),
                 ),
-                Err(e) => (
-                    "500 Internal Server Error",
-                    engine_error_body(&e),
-                ),
+                Err(e) => ("500 Internal Server Error", engine_error_body(&e)),
             };
-            let _ = write_json_response(stream, status, &body, &req.accept_encoding, req.keep_alive)
-                .await;
+            let _ =
+                write_json_response(stream, status, &body, &req.accept_encoding, req.keep_alive)
+                    .await;
         }
         _ => {
             let _ = write_json_response(
@@ -962,7 +1009,9 @@ pub async fn run_serve(args: &[String]) -> nano_engine::Result<()> {
     let mut idx = 0;
     while idx < args.len() {
         match args[idx].as_str() {
-            "--model" => model_path = PathBuf::from(super::cli::flag_value(args, &mut idx, "--model")?),
+            "--model" => {
+                model_path = PathBuf::from(super::cli::flag_value(args, &mut idx, "--model")?)
+            }
             "--host" => host = super::cli::flag_value(args, &mut idx, "--host")?.to_owned(),
             "--port" => port = super::cli::flag_value_parse(args, &mut idx, "--port")?,
             other => {
@@ -1029,7 +1078,9 @@ pub async fn run_serve(args: &[String]) -> nano_engine::Result<()> {
                     }
                     Err(_) => {
                         let body = serde_json::json!({"error": {"message": "request read timed out", "type": "invalid_request_error"}});
-                        let _ = write_json_response(&mut wr, "408 Request Timeout", &body, "", false).await;
+                        let _ =
+                            write_json_response(&mut wr, "408 Request Timeout", &body, "", false)
+                                .await;
                         break;
                     }
                 };
@@ -1088,6 +1139,118 @@ mod tests {
         let (bytes, enc) = encode_json_payload(&v, "gzip, zstd-dict").unwrap();
         assert_eq!(enc, Some("zstd-dict"));
         let decoded = decode_request_body(bytes, "zstd-dict").unwrap();
-        assert_eq!(serde_json::from_slice::<serde_json::Value>(&decoded).unwrap(), v);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&decoded).unwrap(),
+            v
+        );
+    }
+
+    #[test]
+    fn accept_encoding_q_zero_not_selected() {
+        let v = serde_json::json!({"status": "ok"});
+        assert_eq!(encode_json_payload(&v, "zstd;q=0").unwrap().1, None);
+        assert_eq!(encode_json_payload(&v, "zstd-dict;q=0").unwrap().1, None);
+        assert_eq!(
+            encode_json_payload(&v, "zstd-dict;q=0, zstd").unwrap().1,
+            Some("zstd")
+        );
+        assert_eq!(
+            encode_json_payload(&v, "zstd ; q=0, zstd-dict").unwrap().1,
+            Some("zstd-dict")
+        );
+    }
+
+    fn parse_with(extra: serde_json::Value) -> Result<ChatInput, &'static str> {
+        let mut body = serde_json::json!({
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        parse_chat_body(&serde_json::to_vec(&body).unwrap())
+    }
+
+    #[test]
+    fn chat_body_validation() {
+        for bad in [
+            serde_json::json!({"max_tokens": -1}),
+            serde_json::json!({"max_tokens": 1.5}),
+            serde_json::json!({"max_tokens": "64"}),
+            serde_json::json!({"max_tokens": true}),
+            serde_json::json!({"max_tokens": null}),
+            serde_json::json!({"max_completion_tokens": -2}),
+        ] {
+            assert_eq!(
+                parse_with(bad).err(),
+                Some("`max_tokens` must be a non-negative integer")
+            );
+        }
+        assert_eq!(
+            parse_with(serde_json::json!({"max_tokens": 64.0}))
+                .unwrap()
+                .max_tokens,
+            64
+        );
+        assert_eq!(
+            parse_with(serde_json::json!({"max_tokens": 999_999}))
+                .unwrap()
+                .max_tokens,
+            MAX_COMPLETION_TOKENS
+        );
+        assert_eq!(
+            parse_with(serde_json::json!({"temperature": -0.1})).err(),
+            Some("`temperature` must be a non-negative number")
+        );
+        assert_eq!(
+            parse_with(serde_json::json!({"temperature": "hot"})).err(),
+            Some("`temperature` must be a non-negative number")
+        );
+        assert!(parse_with(serde_json::json!({"temperature": 0})).is_ok());
+        assert_eq!(
+            parse_with(serde_json::json!({"top_p": 1.5})).err(),
+            Some("`top_p` must be a number in (0, 1]")
+        );
+        assert_eq!(
+            parse_with(serde_json::json!({"top_p": 0})).err(),
+            Some("`top_p` must be a number in (0, 1]")
+        );
+        assert!(parse_with(serde_json::json!({"top_p": 1.0})).is_ok());
+    }
+
+    #[test]
+    fn dimensions_validation() {
+        let err = Some("`dimensions` must be an integer between 64 and 2048");
+        assert_eq!(parse_dimensions(&serde_json::json!({})), Ok(2048));
+        assert_eq!(
+            parse_dimensions(&serde_json::json!({"dimensions": 64})),
+            Ok(64)
+        );
+        assert_eq!(
+            parse_dimensions(&serde_json::json!({"dimensions": 2048})),
+            Ok(2048)
+        );
+        assert_eq!(
+            parse_dimensions(&serde_json::json!({"dimensions": 100.0})),
+            Ok(100)
+        );
+        for bad in [
+            serde_json::json!({"dimensions": 63}),
+            serde_json::json!({"dimensions": 2049}),
+            serde_json::json!({"dimensions": -1}),
+            serde_json::json!({"dimensions": 100.5}),
+            serde_json::json!({"dimensions": "1024"}),
+        ] {
+            assert_eq!(parse_dimensions(&bad).err(), err);
+        }
+    }
+
+    #[test]
+    fn loopback_host_check() {
+        for ok in ["127.0.0.1", "::1", "[::1]", "localhost", "LOCALHOST"] {
+            assert!(is_loopback_host(ok), "{ok}");
+        }
+        for bad in ["0.0.0.0", "::", "192.168.1.1", "example.com"] {
+            assert!(!is_loopback_host(bad), "{bad}");
+        }
     }
 }

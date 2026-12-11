@@ -21,8 +21,8 @@ use nano_metal::buffer::MetalBuffer;
 use nano_metal::context::MetalContext;
 use nano_metal::lora::{LORA_MAX_RANK, LoraKernels};
 use nano_metal::nvme_kv::{
-    PageCentroid, QSA_DEFAULT_TOP_K_PAGES, QSA_PAGE_TOKENS, QSA_SUBBLOCKS_PER_PAGE,
-    QSA_SUBBLOCK_TOKENS, QsaNvmeKvStore,
+    PageCentroid, QSA_DEFAULT_TOP_K_PAGES, QSA_PAGE_TOKENS, QSA_SUBBLOCK_TOKENS,
+    QSA_SUBBLOCKS_PER_PAGE, QsaNvmeKvStore,
 };
 use nano_metal::ops::{
     AttentionWorkspace, CONV_CHANNELS, GDN_DIM, GDN_HEADS, GDN_OUT_WIDTH, KV_HEADS, KvFormat,
@@ -125,7 +125,9 @@ fn row_score(row: &[f32], next: Option<u32>) -> TokenScore {
     let (top, max) = row
         .iter()
         .enumerate()
-        .fold((0, f32::NEG_INFINITY), |(ti, tm), (i, &l)| if l > tm { (i, l) } else { (ti, tm) });
+        .fold((0, f32::NEG_INFINITY), |(ti, tm), (i, &l)| {
+            if l > tm { (i, l) } else { (ti, tm) }
+        });
     let log_sum = row.iter().map(|&l| (l - max).exp()).sum::<f32>().ln() + max;
     TokenScore {
         top: top as u32,
@@ -201,19 +203,23 @@ impl MemoryProfile {
     /// hot ring (~14 MiB Q4) and spill older pages to `NVMe` automatically up to 1,048,576 tokens.
     #[must_use]
     pub fn for_budget(budget_bytes: u64) -> Self {
-        let peak = |bytes_per_token: usize, tokens: usize| (bytes_per_token * tokens) as u64 * 3 / 2;
+        let peak =
+            |bytes_per_token: usize, tokens: usize| (bytes_per_token * tokens) as u64 * 3 / 2;
         let roomy = budget_bytes >= 6 << 30;
         let hot_kv_capacity = if roomy { 32_768 } else { 4_096 };
         let lm_q8 = peak(12 * KvFormat::Q8.token_bytes(), hot_kv_capacity);
         Self {
             budget_bytes,
             prefill_rows: if roomy { 512 } else { 128 },
-            kv_bits: if roomy && lm_q8 <= budget_bytes / 4 { 8 } else { 4 },
+            kv_bits: if roomy && lm_q8 <= budget_bytes / 4 {
+                8
+            } else {
+                4
+            },
             kv_q8_max_tokens: {
                 let mut threshold = 1024usize;
                 while threshold * 2 <= hot_kv_capacity
-                    && peak(12 * KvFormat::Q8.token_bytes(), threshold * 2)
-                        <= budget_bytes / 4
+                    && peak(12 * KvFormat::Q8.token_bytes(), threshold * 2) <= budget_bytes / 4
                 {
                     threshold *= 2;
                 }
@@ -288,7 +294,10 @@ impl RecurrentState {
             history: h,
             rollback_history: rh,
             tape_qkv: MetalBuffer::empty(dev, MAX_VERIFY_TOKENS * CONV_CHANNELS as usize * 4)?,
-            tape_convolved: MetalBuffer::empty(dev, MAX_VERIFY_TOKENS * CONV_CHANNELS as usize * 4)?,
+            tape_convolved: MetalBuffer::empty(
+                dev,
+                MAX_VERIFY_TOKENS * CONV_CHANNELS as usize * 4,
+            )?,
             tape_decay: MetalBuffer::empty(dev, MAX_VERIFY_TOKENS * GDN_HEADS as usize * 4)?,
             tape_beta: MetalBuffer::empty(dev, MAX_VERIFY_TOKENS * GDN_HEADS as usize * 4)?,
         })
@@ -497,7 +506,9 @@ fn slice_any_matrix(mat: AnyMatrix<'_>, max_rows: u32) -> AnyMatrix<'_> {
 /// Prompt-cache directory key: the first 16 hex digits of the payload SHA-256. The header is
 /// untrusted and the key names a directory, so anything but hex (`..`, `/`) disables the cache.
 pub(crate) fn prompt_cache_key(payload_sha256: &str) -> Option<&str> {
-    payload_sha256.get(..16).filter(|k| k.bytes().all(|b| b.is_ascii_hexdigit()))
+    payload_sha256
+        .get(..16)
+        .filter(|k| k.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 #[allow(clippy::struct_excessive_bools)]
@@ -607,7 +618,10 @@ impl NanoEngine {
         Self::open_with_profile(model_path, MemoryProfile::detect())
     }
 
-    pub(crate) fn open_with_profile(model_path: &Path, profile: MemoryProfile) -> crate::Result<Self> {
+    pub(crate) fn open_with_profile(
+        model_path: &Path,
+        profile: MemoryProfile,
+    ) -> crate::Result<Self> {
         let model_path_buf = model_path.to_path_buf();
         let parent = model_path.parent();
         let tok_model_path = model_path_buf.clone();
@@ -647,7 +661,11 @@ impl NanoEngine {
         let rot512_2048 = SignedHadamard512::new(&ctx, &deterministic_signs(WIDTH))?;
 
         let dev = ctx.device();
-        let kv_format = if profile.kv_bits == 4 { KvFormat::Q4 } else { KvFormat::Q8 };
+        let kv_format = if profile.kv_bits == 4 {
+            KvFormat::Q4
+        } else {
+            KvFormat::Q8
+        };
 
         let mut recurrent = Vec::with_capacity(18);
         for _ in 0..18 {
@@ -703,7 +721,11 @@ impl NanoEngine {
                 (Vec::new(), Vec::new(), None, None, None)
             };
 
-        let nvme_layers = 6 + if lt2.is_some() { 3 * LT2_MAX_EXTRA_PASSES } else { 0 };
+        let nvme_layers = 6 + if lt2.is_some() {
+            3 * LT2_MAX_EXTRA_PASSES
+        } else {
+            0
+        };
         let nvme_kv = QsaNvmeKvStore::new(
             &ctx,
             nvme_layers,
@@ -751,13 +773,17 @@ impl NanoEngine {
         // One compact logits row per draft-round row (row stride = the lm_head slice the MTP
         // scores), so a whole chain is sampled with a single multi-row greedy/top-k pass.
         let mtp_slice_vocab = (artifact.matrix_at(lm_head).0.rows() as usize).min(MTP_VOCAB_SLICE);
-        let mtp_logits_buf =
-            MetalBuffer::empty(dev, (MTP_MAX_DRAFTS + 1) * mtp_slice_vocab * 4)?;
+        let mtp_logits_buf = MetalBuffer::empty(dev, (MTP_MAX_DRAFTS + 1) * mtp_slice_vocab * 4)?;
 
         let disk_cache = parent
             .zip(prompt_cache_key(&artifact.header.payload_sha256))
             .and_then(|(dir, key)| {
-                DiskCache::open(&dir.join(".prompt-cache"), key, kv_format, profile.prompt_cache_bytes)
+                DiskCache::open(
+                    &dir.join(".prompt-cache"),
+                    key,
+                    kv_format,
+                    profile.prompt_cache_bytes,
+                )
             });
         let ane = AneState::start();
         let engine = Self {
@@ -927,7 +953,10 @@ impl NanoEngine {
         // instead of leaving a mix of old- and new-sized caches behind.
         let mut staged = Vec::with_capacity(count);
         for _ in 0..count {
-            match (MetalBuffer::empty(dev, bytes), MetalBuffer::empty(dev, bytes)) {
+            match (
+                MetalBuffer::empty(dev, bytes),
+                MetalBuffer::empty(dev, bytes),
+            ) {
                 (Ok(k), Ok(v)) => staged.push((k, v)),
                 _ => return,
             }
@@ -1009,7 +1038,9 @@ impl NanoEngine {
         let ckpt_lcp = self
             .prefix_cache
             .iter()
-            .filter(|ckpt| ckpt.tokens.len() <= max_reusable && prompt_ids.starts_with(&ckpt.tokens))
+            .filter(|ckpt| {
+                ckpt.tokens.len() <= max_reusable && prompt_ids.starts_with(&ckpt.tokens)
+            })
             .map(|ckpt| ckpt.tokens.len())
             .max()
             .unwrap_or(0);
@@ -1036,7 +1067,11 @@ impl NanoEngine {
         }
         self.cache_tick += 1;
         let tick = self.cache_tick;
-        if let Some(idx) = self.prefix_cache.iter().position(|ckpt| ckpt.tokens == prefix_tokens) {
+        if let Some(idx) = self
+            .prefix_cache
+            .iter()
+            .position(|ckpt| ckpt.tokens == prefix_tokens)
+        {
             let existing = &mut self.prefix_cache[idx];
             existing.last_used_tick = tick;
             existing.pinned_system |= pinned_system;
@@ -1159,7 +1194,11 @@ impl NanoEngine {
         if incoming > cap {
             return false;
         }
-        let mut total: u64 = self.prefix_cache.iter().map(|c| self.checkpoint_bytes(c.tokens.len())).sum();
+        let mut total: u64 = self
+            .prefix_cache
+            .iter()
+            .map(|c| self.checkpoint_bytes(c.tokens.len()))
+            .sum();
         while (self.prefix_cache.len() >= self.profile.prefix_checkpoints || total + incoming > cap)
             && let Some((evict_idx, _)) = self
                 .prefix_cache
@@ -1174,7 +1213,9 @@ impl NanoEngine {
     }
 
     fn checkpoint_bytes(&self, prefix_len: usize) -> u64 {
-        self.checkpoint_section_lens(prefix_len).iter().sum::<usize>() as u64
+        self.checkpoint_section_lens(prefix_len)
+            .iter()
+            .sum::<usize>() as u64
     }
 
     /// Bytes of each checkpoint section for a `prefix_len` prefix, in `PrefixCheckpoint` order:
@@ -1263,7 +1304,8 @@ impl NanoEngine {
             .max_by_key(|(_, ckpt)| ckpt.tokens.len())
             .map(|(idx, _)| idx);
         let mut best_ckpt_len = best_ckpt_idx.map_or(0, |idx| self.prefix_cache[idx].tokens.len());
-        let resident_usable = resident_lcp == self.position && self.position > 0 && self.rope_delta == 0;
+        let resident_usable =
+            resident_lcp == self.position && self.position > 0 && self.rope_delta == 0;
 
         // A longer prefix on disk is mapped zero-copy and joins the in-memory checkpoints.
         if let Some(disk) = &self.disk_cache
@@ -1389,7 +1431,10 @@ impl NanoEngine {
             } else {
                 0
             };
-            if let Err(e) = batch.blit_buffer_copies(copies).and_then(|()| batch.commit_and_wait()) {
+            if let Err(e) = batch
+                .blit_buffer_copies(copies)
+                .and_then(|()| batch.commit_and_wait())
+            {
                 self.reset();
                 self.prefix_cache.swap_remove(ckpt_idx);
                 return Err(e.into());
@@ -1441,7 +1486,6 @@ impl NanoEngine {
         self.profile
     }
 
-
     fn take_ane(&mut self) -> Option<Box<AneFfnOffload>> {
         match std::mem::replace(&mut self.ane, AneState::Busy) {
             AneState::Ready(offload) => Some(offload),
@@ -1487,7 +1531,9 @@ impl NanoEngine {
     ) -> crate::Result<Result<Box<AneFfnOffload>, String>> {
         let mut offload = AneFfnOffload::new(&self.ctx, &self.shaders, prog)?;
         if !offload.resolve_ffn_handles(&self.artifact)? {
-            return Ok(Err("an FFN layer is not three INT4_G64/INT3_G64 matrices".into()));
+            return Ok(Err(
+                "an FFN layer is not three INT4_G64/INT3_G64 matrices".into()
+            ));
         }
         let (_, tol) = check_rows_and_tolerance();
         let rows = self.profile.prefill_rows.min(ANE_MAX_ROWS);
@@ -1511,7 +1557,15 @@ impl NanoEngine {
             for l in 0..CALIBRATION_LAYERS {
                 // The GPU stages layer l + 1 while the ANE evaluates layer l.
                 let next = (l + 1 < CALIBRATION_LAYERS).then_some(l + 1);
-                if !offload.encode_layer_ffn(&mut batch, &self.artifact, l, next, &self.normed, &self.branch, rows as u32)? {
+                if !offload.encode_layer_ffn(
+                    &mut batch,
+                    &self.artifact,
+                    l,
+                    next,
+                    &self.normed,
+                    &self.branch,
+                    rows as u32,
+                )? {
                     return Ok(Err(format!("no ANE function for {rows} rows")));
                 }
             }
@@ -1525,11 +1579,34 @@ impl NanoEngine {
             let mut batch = CommandBatch::new(&self.ctx)?;
             for l in 0..CALIBRATION_LAYERS {
                 let lw = self.layers[l];
-                self.project_layer_matrix(&mut batch, lw.gate, &self.normed, &self.ffn_gate, rows as u32)?;
-                self.project_layer_matrix(&mut batch, lw.up, &self.normed, &self.ffn_up, rows as u32)?;
-                self.ops
-                    .swiglu(&mut batch, &self.ffn_gate, &self.ffn_up, &self.ffn_prod, (rows * FFN) as u32);
-                self.project_layer_matrix(&mut batch, lw.down, &self.ffn_prod, &self.hidden_alt, rows as u32)?;
+                self.project_layer_matrix(
+                    &mut batch,
+                    lw.gate,
+                    &self.normed,
+                    &self.ffn_gate,
+                    rows as u32,
+                )?;
+                self.project_layer_matrix(
+                    &mut batch,
+                    lw.up,
+                    &self.normed,
+                    &self.ffn_up,
+                    rows as u32,
+                )?;
+                self.ops.swiglu(
+                    &mut batch,
+                    &self.ffn_gate,
+                    &self.ffn_up,
+                    &self.ffn_prod,
+                    (rows * FFN) as u32,
+                );
+                self.project_layer_matrix(
+                    &mut batch,
+                    lw.down,
+                    &self.ffn_prod,
+                    &self.hidden_alt,
+                    rows as u32,
+                )?;
             }
             batch.commit_and_wait()?;
             gpu_s = gpu_s.min(start.elapsed().as_secs_f64());
@@ -1608,7 +1685,14 @@ impl NanoEngine {
             let end = (start + self.profile.prefill_rows).min(ids.len());
             let chunk = &ids[start..end];
             let is_last = end == ids.len();
-            self.forward_step(Some(chunk), chunk.len(), Rope::Text(self.rope_delta), false, 0, 0)?;
+            self.forward_step(
+                Some(chunk),
+                chunk.len(),
+                Rope::Text(self.rope_delta),
+                false,
+                0,
+                0,
+            )?;
             self.position += chunk.len();
             self.active_tokens.extend_from_slice(chunk);
             if self.mtp.is_some()
@@ -1703,7 +1787,14 @@ impl NanoEngine {
         };
         let mut scores = vec![empty; ids.len()];
         for (b, block) in ids.chunks(rows).enumerate() {
-            self.forward_step(Some(block), block.len(), Rope::Text(0), false, block.len(), 0)?;
+            self.forward_step(
+                Some(block),
+                block.len(),
+                Rope::Text(0),
+                false,
+                block.len(),
+                0,
+            )?;
             self.position += block.len();
             let logits = unsafe { &self.logits.as_slice::<f32>()[..block.len() * VOCAB] };
             let next = &ids[b * rows + 1..];
@@ -1711,9 +1802,15 @@ impl NanoEngine {
             // Single-threaded, these row statistics cost about as much as the GPU pass itself.
             let per = block.len().div_ceil(threads);
             thread::scope(|s| {
-                for (c, (out, chunk)) in out.chunks_mut(per).zip(logits.chunks(per * VOCAB)).enumerate() {
+                for (c, (out, chunk)) in out
+                    .chunks_mut(per)
+                    .zip(logits.chunks(per * VOCAB))
+                    .enumerate()
+                {
                     s.spawn(move || {
-                        for (r, (score, row)) in out.iter_mut().zip(chunk.as_chunks::<VOCAB>().0).enumerate() {
+                        for (r, (score, row)) in
+                            out.iter_mut().zip(chunk.as_chunks::<VOCAB>().0).enumerate()
+                        {
                             *score = row_score(row, next.get(c * per + r).copied());
                         }
                     });
@@ -1730,7 +1827,9 @@ impl NanoEngine {
             ScorePrompt::Ids(ids) => ids,
         };
         if ids.is_empty() || ids.iter().any(|&id| id as usize >= VOCAB) {
-            return Err(Error::InvalidArgument("prompt must be 1+ valid token ids".into()));
+            return Err(Error::InvalidArgument(
+                "prompt must be 1+ valid token ids".into(),
+            ));
         }
         let scores = self.score_tokens(&ids)?;
         let piece = |id: u32| {
@@ -1866,7 +1965,9 @@ impl NanoEngine {
                 tokens,
                 false,
             )?;
-            Ok(self.proj.matmul(batch, mat, &self.rotated_width, output, tokens)?)
+            Ok(self
+                .proj
+                .matmul(batch, mat, &self.rotated_width, output, tokens)?)
         } else {
             Ok(self.proj.matmul(batch, mat, input, output, tokens)?)
         }
@@ -2022,11 +2123,17 @@ impl NanoEngine {
                 for head in 0..2 {
                     for blk in 0..8 {
                         let s_off = 512 + (head * 8 + blk) * 2;
-                        let q8_scale = half::f16::from_le_bytes([srow[s_off], srow[s_off + 1]]).to_f32();
+                        let q8_scale =
+                            half::f16::from_le_bytes([srow[s_off], srow[s_off + 1]]).to_f32();
                         let q4_scale = (q8_scale * (127.0 / 7.0)).min(65504.0);
-                        let inv = if q4_scale > 0.0 { q8_scale / q4_scale } else { 0.0 };
+                        let inv = if q4_scale > 0.0 {
+                            q8_scale / q4_scale
+                        } else {
+                            0.0
+                        };
                         let d_soff = 256 + (head * 8 + blk) * 2;
-                        drow[d_soff..d_soff + 2].copy_from_slice(&half::f16::from_f32(q4_scale).to_le_bytes());
+                        drow[d_soff..d_soff + 2]
+                            .copy_from_slice(&half::f16::from_f32(q4_scale).to_le_bytes());
                         for p in 0..16 {
                             let i0 = srow[head * 256 + blk * 32 + p * 2].cast_signed();
                             let i1 = srow[head * 256 + blk * 32 + p * 2 + 1].cast_signed();
@@ -2104,62 +2211,76 @@ impl NanoEngine {
         let base_page_id = (self.hot_base_pos / page_toks) as u32;
         let active_extra = self.loop_depth.saturating_sub(1);
 
-        let mut spill_layer = |nvme_layer_idx: usize, cache: &FullAttentionCache| -> crate::Result<()> {
-            let sub_i8_bytes = (KV_HEADS as usize) * 256;
-            let sub_sc_bytes = (KV_HEADS as usize) * 4;
-            for p in 0..pages_to_spill {
-                let slot = (p * page_toks) as u32;
-                let mut batch = CommandBatch::new(&self.ctx)?;
-                for sb in 0..QSA_SUBBLOCKS_PER_PAGE {
-                    self.ops.kv_page_centroid_at(
-                        &mut batch,
-                        &cache.k_cache,
-                        (&self.centroid_i8, sb * sub_i8_bytes),
-                        (&self.centroid_scales, sb * sub_sc_bytes),
-                        slot + (sb as u32) * QSA_SUBBLOCK_TOKENS,
-                        QSA_SUBBLOCK_TOKENS,
-                        self.kv_format,
-                    );
-                }
-                batch.commit_and_wait()?;
-                let mut centroid = PageCentroid::default();
-                unsafe {
-                    let qi = self.centroid_i8.as_slice::<i8>();
-                    let sc = self.centroid_scales.as_slice::<f32>();
+        let mut spill_layer =
+            |nvme_layer_idx: usize, cache: &FullAttentionCache| -> crate::Result<()> {
+                let sub_i8_bytes = (KV_HEADS as usize) * 256;
+                let sub_sc_bytes = (KV_HEADS as usize) * 4;
+                for p in 0..pages_to_spill {
+                    let slot = (p * page_toks) as u32;
+                    let mut batch = CommandBatch::new(&self.ctx)?;
                     for sb in 0..QSA_SUBBLOCKS_PER_PAGE {
-                        let i8_base = sb * sub_i8_bytes;
-                        let sc_base = sb * (KV_HEADS as usize);
-                        centroid.blocks[sb]
-                            .i8_vecs
-                            .copy_from_slice(&qi[i8_base..i8_base + sub_i8_bytes]);
-                        centroid.blocks[sb].scales[0] = sc[sc_base];
-                        centroid.blocks[sb].scales[1] = sc[sc_base + 1];
+                        self.ops.kv_page_centroid_at(
+                            &mut batch,
+                            &cache.k_cache,
+                            (&self.centroid_i8, sb * sub_i8_bytes),
+                            (&self.centroid_scales, sb * sub_sc_bytes),
+                            slot + (sb as u32) * QSA_SUBBLOCK_TOKENS,
+                            QSA_SUBBLOCK_TOKENS,
+                            self.kv_format,
+                        );
                     }
+                    batch.commit_and_wait()?;
+                    let mut centroid = PageCentroid::default();
+                    unsafe {
+                        let qi = self.centroid_i8.as_slice::<i8>();
+                        let sc = self.centroid_scales.as_slice::<f32>();
+                        for sb in 0..QSA_SUBBLOCKS_PER_PAGE {
+                            let i8_base = sb * sub_i8_bytes;
+                            let sc_base = sb * (KV_HEADS as usize);
+                            centroid.blocks[sb]
+                                .i8_vecs
+                                .copy_from_slice(&qi[i8_base..i8_base + sub_i8_bytes]);
+                            centroid.blocks[sb].scales[0] = sc[sc_base];
+                            centroid.blocks[sb].scales[1] = sc[sc_base + 1];
+                        }
+                    }
+                    let page_id = base_page_id + p as u32;
+                    self.nvme_kv
+                        .set_page_centroid(nvme_layer_idx, page_id, centroid);
+                    self.nvme_kv.spill_page(
+                        nvme_layer_idx,
+                        page_id,
+                        &cache.k_cache,
+                        &cache.v_cache,
+                        slot,
+                        QSA_PAGE_TOKENS,
+                    )?;
                 }
-                let page_id = base_page_id + p as u32;
-                self.nvme_kv.set_page_centroid(nvme_layer_idx, page_id, centroid);
-                self.nvme_kv.spill_page(
-                    nvme_layer_idx,
-                    page_id,
-                    &cache.k_cache,
-                    &cache.v_cache,
-                    slot,
-                    QSA_PAGE_TOKENS,
-                )?;
-            }
-            Ok(())
-        };
+                Ok(())
+            };
 
         for idx in 0..self.attention_caches.len() {
             let ck = self.attention_caches[idx].k_cache.clone();
             let cv = self.attention_caches[idx].v_cache.clone();
-            spill_layer(idx, &FullAttentionCache { k_cache: ck, v_cache: cv })?;
+            spill_layer(
+                idx,
+                &FullAttentionCache {
+                    k_cache: ck,
+                    v_cache: cv,
+                },
+            )?;
         }
         for extra in 0..active_extra {
             for idx in 0..self.lt2_attention[extra].len() {
                 let ck = self.lt2_attention[extra][idx].k_cache.clone();
                 let cv = self.lt2_attention[extra][idx].v_cache.clone();
-                spill_layer(6 + extra * 3 + idx, &FullAttentionCache { k_cache: ck, v_cache: cv })?;
+                spill_layer(
+                    6 + extra * 3 + idx,
+                    &FullAttentionCache {
+                        k_cache: ck,
+                        v_cache: cv,
+                    },
+                )?;
             }
         }
 
@@ -2215,7 +2336,14 @@ impl NanoEngine {
         speculative_verify: bool,
         compute_logits_rows: usize,
     ) -> crate::Result<()> {
-        self.forward_step(None, tokens, rope, speculative_verify, compute_logits_rows, 0)
+        self.forward_step(
+            None,
+            tokens,
+            rope,
+            speculative_verify,
+            compute_logits_rows,
+            0,
+        )
     }
 
     fn forward_step(
@@ -2276,7 +2404,8 @@ impl NanoEngine {
     fn finish_ane(&mut self, ane_offload: Option<Box<AneFfnOffload>>) -> crate::Result<()> {
         if let Some(ane) = ane_offload {
             if !ane.finish_and_check() {
-                self.ane = AneState::Off("ANE evaluation failed or produced non-finite values".into());
+                self.ane =
+                    AneState::Off("ANE evaluation failed or produced non-finite values".into());
                 self.reset();
                 return Err(Error::AneFailed);
             }
@@ -2307,7 +2436,15 @@ impl NanoEngine {
         let has_lora = self.lora_active && self.aux.as_ref().is_some_and(|a| a.has_lora);
         let has_mlp_lora = self.lora_active && self.aux.as_ref().is_some_and(|a| a.has_mlp);
 
-        if let Mixer::Attention { q, k, v, o, q_norm_at, k_norm_at } = lw.mixer {
+        if let Mixer::Attention {
+            q,
+            k,
+            v,
+            o,
+            q_norm_at,
+            k_norm_at,
+        } = lw.mixer
+        {
             let (q_mat, q_rot) = self.artifact.matrix_at(q);
             let (k_mat, k_rot) = self.artifact.matrix_at(k);
             let (v_mat, v_rot) = self.artifact.matrix_at(v);
@@ -2330,9 +2467,12 @@ impl NanoEngine {
                 );
             } else if !q_rot && !k_rot && !v_rot {
                 batch.independent(|batch| {
-                    self.proj.matmul(batch, q_mat, &self.normed, &self.attn_qg, tokens_u32)?;
-                    self.proj.matmul(batch, k_mat, &self.normed, &self.attn_k, tokens_u32)?;
-                    self.proj.matmul(batch, v_mat, &self.normed, &self.attn_v, tokens_u32)
+                    self.proj
+                        .matmul(batch, q_mat, &self.normed, &self.attn_qg, tokens_u32)?;
+                    self.proj
+                        .matmul(batch, k_mat, &self.normed, &self.attn_k, tokens_u32)?;
+                    self.proj
+                        .matmul(batch, v_mat, &self.normed, &self.attn_v, tokens_u32)
                 })?;
             } else {
                 self.project_layer_matrix(batch, q, &self.normed, &self.attn_qg, tokens_u32)?;
@@ -2340,9 +2480,30 @@ impl NanoEngine {
                 self.project_layer_matrix(batch, v, &self.normed, &self.attn_v, tokens_u32)?;
             }
             if has_lora {
-                self.apply_lora_if_active(batch, layer, LoraTarget::QProj, &self.normed, &self.attn_qg, tokens_u32);
-                self.apply_lora_if_active(batch, layer, LoraTarget::KProj, &self.normed, &self.attn_k, tokens_u32);
-                self.apply_lora_if_active(batch, layer, LoraTarget::VProj, &self.normed, &self.attn_v, tokens_u32);
+                self.apply_lora_if_active(
+                    batch,
+                    layer,
+                    LoraTarget::QProj,
+                    &self.normed,
+                    &self.attn_qg,
+                    tokens_u32,
+                );
+                self.apply_lora_if_active(
+                    batch,
+                    layer,
+                    LoraTarget::KProj,
+                    &self.normed,
+                    &self.attn_k,
+                    tokens_u32,
+                );
+                self.apply_lora_if_active(
+                    batch,
+                    layer,
+                    LoraTarget::VProj,
+                    &self.normed,
+                    &self.attn_v,
+                    tokens_u32,
+                );
             }
 
             let (cache_k, cache_v, nvme_layer_idx) = if pass_idx == 0 {
@@ -2353,7 +2514,11 @@ impl NanoEngine {
                 let extra = pass_idx - 1;
                 let lt2_attn_idx = (layer - LT2_START_LAYER) / FULL_INTERVAL;
                 let c = &self.lt2_attention[extra][lt2_attn_idx];
-                (c.k_cache.clone(), c.v_cache.clone(), 6 + extra * 3 + lt2_attn_idx)
+                (
+                    c.k_cache.clone(),
+                    c.v_cache.clone(),
+                    6 + extra * 3 + lt2_attn_idx,
+                )
             };
             let hot_len = self.position.saturating_sub(self.hot_base_pos);
             let kv_pos = hot_len as u32;
@@ -2385,21 +2550,28 @@ impl NanoEngine {
                 let prev = std::mem::replace(batch, CommandBatch::new(&self.ctx)?);
                 prev.commit_and_wait()?;
                 let last_q_off = (tokens - 1) * 2048;
-                let q_row = unsafe { &self.attn_q.as_slice::<f32>()[last_q_off..last_q_off + 2048] };
+                let q_row =
+                    unsafe { &self.attn_q.as_slice::<f32>()[last_q_off..last_q_off + 2048] };
                 let max_spilled_page = (self.hot_base_pos / QSA_PAGE_TOKENS as usize) as u32;
-                let page_ids = self.nvme_kv.select_top_k_pages(nvme_layer_idx, q_row, max_spilled_page);
+                let page_ids =
+                    self.nvme_kv
+                        .select_top_k_pages(nvme_layer_idx, q_row, max_spilled_page);
                 let slot_bytes = self.kv_format.token_bytes();
-                let sparse_slots = QSA_DEFAULT_TOP_K_PAGES * QSA_PAGE_TOKENS as usize + self.profile.hot_kv_capacity;
+                let sparse_slots = QSA_DEFAULT_TOP_K_PAGES * QSA_PAGE_TOKENS as usize
+                    + self.profile.hot_kv_capacity;
                 let (mut sk, mut sv) = if let Some(pair) = self.sparse_kv.take() {
                     pair
                 } else {
                     let bytes = sparse_slots * slot_bytes;
                     let dev = self.ctx.device();
-                    (MetalBuffer::empty(dev, bytes)?, MetalBuffer::empty(dev, bytes)?)
+                    (
+                        MetalBuffer::empty(dev, bytes)?,
+                        MetalBuffer::empty(dev, bytes)?,
+                    )
                 };
-                let fetched_tokens = self
-                    .nvme_kv
-                    .fetch_pages_into(nvme_layer_idx, &page_ids, &mut sk, &mut sv)?;
+                let fetched_tokens =
+                    self.nvme_kv
+                        .fetch_pages_into(nvme_layer_idx, &page_ids, &mut sk, &mut sv)?;
                 let hot_copy_bytes = (hot_len + tokens) * slot_bytes;
                 let fetched_bytes = (fetched_tokens as usize) * slot_bytes;
                 batch.blit_buffer_copies([
@@ -2448,7 +2620,14 @@ impl NanoEngine {
 
             self.project_layer_matrix(batch, o, &self.attn_out, &self.branch, tokens_u32)?;
             if has_lora {
-                self.apply_lora_if_active(batch, layer, LoraTarget::OProj, &self.attn_out, &self.branch, tokens_u32);
+                self.apply_lora_if_active(
+                    batch,
+                    layer,
+                    LoraTarget::OProj,
+                    &self.attn_out,
+                    &self.branch,
+                    tokens_u32,
+                );
             }
         } else if let Mixer::Recurrent {
             qkv,
@@ -2507,8 +2686,10 @@ impl NanoEngine {
                 && let (AnyMatrix::Bf16(am), AnyMatrix::Bf16(bm)) = (a_mat, b_mat)
             {
                 batch.independent(|batch| {
-                    self.proj.matmul(batch, qkv_mat, &self.normed, qkv_dst, tokens_u32)?;
-                    self.proj.matmul(batch, z_mat, &self.normed, &self.gdn_gate, tokens_u32)?;
+                    self.proj
+                        .matmul(batch, qkv_mat, &self.normed, qkv_dst, tokens_u32)?;
+                    self.proj
+                        .matmul(batch, z_mat, &self.normed, &self.gdn_gate, tokens_u32)?;
                     self.proj.bf16_matmul_pair(
                         batch,
                         am,
@@ -2527,8 +2708,22 @@ impl NanoEngine {
                 self.project_layer_matrix(batch, b, &self.normed, &self.raw_beta, tokens_u32)?;
             }
             if has_lora {
-                self.apply_lora_if_active(batch, layer, LoraTarget::InProjQkv, &self.normed, qkv_dst, tokens_u32);
-                self.apply_lora_if_active(batch, layer, LoraTarget::InProjZ, &self.normed, &self.gdn_gate, tokens_u32);
+                self.apply_lora_if_active(
+                    batch,
+                    layer,
+                    LoraTarget::InProjQkv,
+                    &self.normed,
+                    qkv_dst,
+                    tokens_u32,
+                );
+                self.apply_lora_if_active(
+                    batch,
+                    layer,
+                    LoraTarget::InProjZ,
+                    &self.normed,
+                    &self.gdn_gate,
+                    tokens_u32,
+                );
             }
 
             let (final_hist, final_st, conv_buf, dec_buf, beta_buf) = if speculative_verify {
@@ -2588,7 +2783,14 @@ impl NanoEngine {
             );
             self.project_layer_matrix(batch, out, &self.attn_out, &self.branch, tokens_u32)?;
             if has_lora {
-                self.apply_lora_if_active(batch, layer, LoraTarget::GdnOutProj, &self.attn_out, &self.branch, tokens_u32);
+                self.apply_lora_if_active(
+                    batch,
+                    layer,
+                    LoraTarget::GdnOutProj,
+                    &self.attn_out,
+                    &self.branch,
+                    tokens_u32,
+                );
             }
         }
 
@@ -2607,9 +2809,7 @@ impl NanoEngine {
         );
 
         // Feed-forward SwiGLU (ANE offload for prefill chunks without MLP LoRA, or Metal GPU)
-        let ran_on_ane = if !has_mlp_lora
-            && let Some(ane) = ane_offload
-        {
+        let ran_on_ane = if !has_mlp_lora && let Some(ane) = ane_offload {
             ane.encode_layer_ffn(
                 batch,
                 &self.artifact,
@@ -2644,11 +2844,31 @@ impl NanoEngine {
                     tokens_u32,
                 )?;
             } else {
-                self.project_layer_matrix(batch, lw.gate, &self.normed, &self.ffn_gate, tokens_u32)?;
+                self.project_layer_matrix(
+                    batch,
+                    lw.gate,
+                    &self.normed,
+                    &self.ffn_gate,
+                    tokens_u32,
+                )?;
                 self.project_layer_matrix(batch, lw.up, &self.normed, &self.ffn_up, tokens_u32)?;
                 if has_mlp_lora {
-                    self.apply_lora_if_active(batch, layer, LoraTarget::GateProj, &self.normed, &self.ffn_gate, tokens_u32);
-                    self.apply_lora_if_active(batch, layer, LoraTarget::UpProj, &self.normed, &self.ffn_up, tokens_u32);
+                    self.apply_lora_if_active(
+                        batch,
+                        layer,
+                        LoraTarget::GateProj,
+                        &self.normed,
+                        &self.ffn_gate,
+                        tokens_u32,
+                    );
+                    self.apply_lora_if_active(
+                        batch,
+                        layer,
+                        LoraTarget::UpProj,
+                        &self.normed,
+                        &self.ffn_up,
+                        tokens_u32,
+                    );
                 }
                 self.ops.swiglu(
                     batch,
@@ -2660,7 +2880,14 @@ impl NanoEngine {
             }
             self.project_layer_matrix(batch, lw.down, &self.ffn_prod, &self.branch, tokens_u32)?;
             if has_mlp_lora {
-                self.apply_lora_if_active(batch, layer, LoraTarget::DownProj, &self.ffn_prod, &self.branch, tokens_u32);
+                self.apply_lora_if_active(
+                    batch,
+                    layer,
+                    LoraTarget::DownProj,
+                    &self.ffn_prod,
+                    &self.branch,
+                    tokens_u32,
+                );
             }
         }
 
@@ -2785,7 +3012,9 @@ impl NanoEngine {
         }
         if let Some(ane) = &ane_offload {
             ane.reset_status();
-            if !ane.stage_layer(&mut batch, &self.artifact, 0, 0).unwrap_or(false)
+            if !ane
+                .stage_layer(&mut batch, &self.artifact, 0, 0)
+                .unwrap_or(false)
                 && let Some(a) = ane_offload.take()
             {
                 self.ane = AneState::Ready(a);
@@ -2793,7 +3022,11 @@ impl NanoEngine {
         }
 
         let payload = self.artifact.payload_buffer.clone();
-        let active_loops = if self.lt2.is_some() { self.loop_depth } else { 1 };
+        let active_loops = if self.lt2.is_some() {
+            self.loop_depth
+        } else {
+            1
+        };
 
         // Initial input RMSNorm for layer 0
         self.ops.rms_norm(
@@ -2857,9 +3090,12 @@ impl NanoEngine {
                 );
                 let (down_mat, _) = self.artifact.matrix_at(lt2.bridge_down);
                 let (up_mat, _) = self.artifact.matrix_at(lt2.bridge_up);
-                self.proj.matmul(&mut batch, down_mat, &self.normed, &lt2_mid, tokens_u32)?;
-                self.ops.lt2_silu(&mut batch, &lt2_mid, (tokens * lt2.rank) as u32);
-                self.proj.matmul(&mut batch, up_mat, &lt2_mid, &self.branch, tokens_u32)?;
+                self.proj
+                    .matmul(&mut batch, down_mat, &self.normed, &lt2_mid, tokens_u32)?;
+                self.ops
+                    .lt2_silu(&mut batch, &lt2_mid, (tokens * lt2.rank) as u32);
+                self.proj
+                    .matmul(&mut batch, up_mat, &lt2_mid, &self.branch, tokens_u32)?;
                 self.ops.lt2_bridge_mix(
                     &mut batch,
                     &h_pre,
@@ -2983,8 +3219,13 @@ impl NanoEngine {
                         EPSILON,
                     );
                 }
-                self.proj
-                    .matmul(&mut batch, lm_mat, &self.rotated_width, &self.logits, norm_rows)?;
+                self.proj.matmul(
+                    &mut batch,
+                    lm_mat,
+                    &self.rotated_width,
+                    &self.logits,
+                    norm_rows,
+                )?;
             } else {
                 if compute_logits_rows != tokens || ane_offload.is_some() {
                     self.ops.rms_norm_at(
@@ -3443,8 +3684,14 @@ impl NanoEngine {
         }
         if stochastic {
             let (inv_temp, top_p, min_p) = gpu_params;
-            self.sampling
-                .encode_topk_rows(batch, &self.mtp_logits_buf, off, slice_vocab, 1, top_k)?;
+            self.sampling.encode_topk_rows(
+                batch,
+                &self.mtp_logits_buf,
+                off,
+                slice_vocab,
+                1,
+                top_k,
+            )?;
             self.sampling.encode_sample_rows(
                 batch,
                 1,
@@ -3509,8 +3756,14 @@ impl NanoEngine {
         }
         let n = max_chain + 1;
         if stochastic {
-            self.sampling
-                .encode_topk_rows(batch, &self.mtp_logits_buf, 0, slice_vocab, n, top_k)?;
+            self.sampling.encode_topk_rows(
+                batch,
+                &self.mtp_logits_buf,
+                0,
+                slice_vocab,
+                n,
+                top_k,
+            )?;
         } else {
             self.sampling
                 .encode_greedy_rows(batch, &self.mtp_logits_buf, 0, slice_vocab, n)?;
@@ -3587,7 +3840,10 @@ impl NanoEngine {
                 } else {
                     4.0
                 };
-                (sampler.select_from_candidates(cands).token_id, (-0.5 * margin).exp())
+                (
+                    sampler.select_from_candidates(cands).token_id,
+                    (-0.5 * margin).exp(),
+                )
             },
             |rows| {
                 let r = &rows[row];
@@ -3608,7 +3864,13 @@ impl NanoEngine {
     /// Push the dynamic think-end boost only as a late safety net after `think_floor` tokens when
     /// a genuine verbatim cycle or finite budget reserve is reached inside `<think>`. Line-break
     /// tokens triple the boost.
-    fn push_think_end_boost(&mut self, row: u32, prev_tok: u32, generated_len: usize, think_floor: usize) {
+    fn push_think_end_boost(
+        &mut self,
+        row: u32,
+        prev_tok: u32,
+        generated_len: usize,
+        think_floor: usize,
+    ) {
         if self.dry_scratch.len() >= 4096 {
             return;
         }
@@ -3625,7 +3887,8 @@ impl NanoEngine {
         let mult = if at_boundary || excess >= 80 { 3 } else { 1 };
         let cap = if excess >= 80 { 900 } else { 500 };
         let tagged = (0x80_u32 | row) << 24 | THINK_END_ID;
-        self.dry_scratch.push([tagged, (base_boost * mult).min(cap)]);
+        self.dry_scratch
+            .push([tagged, (base_boost * mult).min(cap)]);
     }
 
     fn record_recent_token(&mut self, token_id: u32, weight: u32) {
@@ -3659,7 +3922,8 @@ impl NanoEngine {
         let t_cpu = Instant::now();
         self.dry_scratch.clear();
         if (self.rep_penalty - 1.0).abs() > 1e-4 || self.presence_penalty.abs() > 1e-4 {
-            self.dry_scratch.extend_from_slice(&self.recent_token_counts);
+            self.dry_scratch
+                .extend_from_slice(&self.recent_token_counts);
         }
         let hist_len = history.len();
         let search_start = hist_len.saturating_sub(512).max(min_pos);
@@ -3799,7 +4063,11 @@ impl NanoEngine {
             prompt_ids,
             max_new_tokens,
             params,
-            |piece| if let Some(f) = &mut on_piece { f(piece) },
+            |piece| {
+                if let Some(f) = &mut on_piece {
+                    f(piece)
+                }
+            },
             || false,
         ))
     }
@@ -3831,7 +4099,11 @@ impl NanoEngine {
             prompt,
             max_new_tokens,
             params,
-            |piece| if let Some(f) = &mut on_piece { f(piece) },
+            |piece| {
+                if let Some(f) = &mut on_piece {
+                    f(piece)
+                }
+            },
             || false,
         ))?;
         self.active_tokens.clear();
@@ -3963,8 +4235,7 @@ impl NanoEngine {
                 let res = vis.calibrate_ane(&self.ctx, off, calib_tokens)?;
                 self.vision_ane_decision = Some(res);
             }
-            let active_ane = offload
-                .filter(|_| matches!(self.vision_ane_decision, Some(Ok(_))));
+            let active_ane = offload.filter(|_| matches!(self.vision_ane_decision, Some(Ok(_))));
             for img in &prepped {
                 encoded.push(vis.encode_with_ane(&self.ctx, img, active_ane)?);
             }
@@ -4190,7 +4461,8 @@ impl NanoEngine {
                     self.presence_penalty,
                 );
                 if first_top_k == 1 {
-                    self.sampling.encode_greedy_rows(&mut batch, &self.logits, 0, VOCAB, 1)?;
+                    self.sampling
+                        .encode_greedy_rows(&mut batch, &self.logits, 0, VOCAB, 1)?;
                 } else {
                     self.sampling.encode_topk_rows(
                         &mut batch,
@@ -4206,13 +4478,19 @@ impl NanoEngine {
             fut.await?;
             if first_top_k == 1 {
                 let token_id = self.sampling.read_greedy_row0().best_id;
-                crate::sampler::SamplingResult { token_id, is_eos: sampler.is_eos(token_id) }
+                crate::sampler::SamplingResult {
+                    token_id,
+                    is_eos: sampler.is_eos(token_id),
+                }
             } else {
                 sampler.select_from_candidates(self.sampling.read_topk_row(0, first_top_k))
             }
         } else if first_top_k == 1 {
             let token_id = self.sampling.read_greedy_row0().best_id;
-            crate::sampler::SamplingResult { token_id, is_eos: sampler.is_eos(token_id) }
+            crate::sampler::SamplingResult {
+                token_id,
+                is_eos: sampler.is_eos(token_id),
+            }
         } else {
             sampler.select_from_candidates(self.sampling.read_topk_row(0, first_top_k))
         };
@@ -4355,9 +4633,9 @@ impl NanoEngine {
 
         while generated.len() < max_new_tokens && !should_stop() {
             if !closed_thinking
-                && generated.iter().any(|&id| {
-                    matches!(id, THINK_END_ID | TOOL_CALL_START_ID)
-                })
+                && generated
+                    .iter()
+                    .any(|&id| matches!(id, THINK_END_ID | TOOL_CALL_START_ID))
             {
                 closed_thinking = true;
                 self.rep_penalty = sampler.repetition_penalty();
@@ -4418,11 +4696,17 @@ impl NanoEngine {
                                 loop_triggered_at = Some(generated.len());
                             }
                         }
-                        let close_floor = loop_triggered_at
-                            .or_else(|| (generated.len() >= budget_close_at).then_some(budget_close_at));
+                        let close_floor = loop_triggered_at.or_else(|| {
+                            (generated.len() >= budget_close_at).then_some(budget_close_at)
+                        });
                         if let Some(floor) = close_floor {
                             for (r, &prev_tok) in block.iter().enumerate() {
-                                self.push_think_end_boost(r as u32, prev_tok, generated.len(), floor);
+                                self.push_think_end_boost(
+                                    r as u32,
+                                    prev_tok,
+                                    generated.len(),
+                                    floor,
+                                );
                             }
                         }
                     }
@@ -4436,8 +4720,7 @@ impl NanoEngine {
                     )
                     .await?;
                 }
-                let greedy_rows =
-                    (top_k == 1).then(|| self.sampling.read_greedy_rows(block.len()));
+                let greedy_rows = (top_k == 1).then(|| self.sampling.read_greedy_rows(block.len()));
                 let mut accepted = 0_usize;
                 let mut hit_eos = false;
                 for i in 0..draft_count {
@@ -4462,8 +4745,7 @@ impl NanoEngine {
                             hit_eos = true;
                             break;
                         }
-                        if let Some(piece) =
-                            self.stream_token_piece(&mut stream_state, target_pick)
+                        if let Some(piece) = self.stream_token_piece(&mut stream_state, target_pick)
                         {
                             on_piece(&piece);
                         }
@@ -4496,9 +4778,7 @@ impl NanoEngine {
                     self.record_recent_token(bonus, 1);
                     if sampler.is_eos(bonus) {
                         hit_eos = true;
-                    } else if let Some(piece) =
-                        self.stream_token_piece(&mut stream_state, bonus)
-                    {
+                    } else if let Some(piece) = self.stream_token_piece(&mut stream_state, bonus) {
                         on_piece(&piece);
                         if should_stop() {
                             hit_eos = true;
@@ -4509,11 +4789,15 @@ impl NanoEngine {
                 accepted_tokens += accepted;
                 if !is_mtp_draft {
                     ngram_accepted_tokens += accepted;
-                    ngram_ema =
-                        0.2_f32.mul_add(accepted as f32 / draft_count.max(1) as f32, 0.8 * ngram_ema);
+                    ngram_ema = 0.2_f32
+                        .mul_add(accepted as f32 / draft_count.max(1) as f32, 0.8 * ngram_ema);
                 }
 
-                let active_extra = if self.lt2.is_some() { self.loop_depth.saturating_sub(1) } else { 0 };
+                let active_extra = if self.lt2.is_some() {
+                    self.loop_depth.saturating_sub(1)
+                } else {
+                    0
+                };
                 if accepted == draft_count {
                     for rstate in &mut self.recurrent {
                         std::mem::swap(&mut rstate.state, &mut rstate.rollback_state);
@@ -4542,9 +4826,7 @@ impl NanoEngine {
                         && self.position + kept_len + MTP_MAX_DRAFTS + 2
                             <= self.profile.hot_kv_capacity;
                     if can_mtp_next {
-                        self.ensure_kv_capacity(
-                            self.position + kept_len + MTP_MAX_DRAFTS + 2,
-                        )?;
+                        self.ensure_kv_capacity(self.position + kept_len + MTP_MAX_DRAFTS + 2)?;
                     }
                     let use_mtp_next = can_mtp_next
                         && !self.nvme_kv.has_spilled()
@@ -4611,7 +4893,10 @@ impl NanoEngine {
                             for pass in &mut self.lt2_recurrent[..active_extra] {
                                 for rstate in pass {
                                     std::mem::swap(&mut rstate.state, &mut rstate.rollback_state);
-                                    std::mem::swap(&mut rstate.history, &mut rstate.rollback_history);
+                                    std::mem::swap(
+                                        &mut rstate.history,
+                                        &mut rstate.rollback_history,
+                                    );
                                 }
                             }
                         }
@@ -4640,12 +4925,7 @@ impl NanoEngine {
                             mtp_round = (max_d >= 1)
                                 .then(|| {
                                     self.encode_mtp_chain(
-                                        &mut batch,
-                                        chain_base,
-                                        max_chain,
-                                        slice,
-                                        top_k,
-                                        gpu_params,
+                                        &mut batch, chain_base, max_chain, slice, top_k, gpu_params,
                                     )
                                 })
                                 .transpose()?;
@@ -4657,7 +4937,12 @@ impl NanoEngine {
                             verify_block.clear();
                             verify_block.push(next_anchor);
                             verify_block.extend_from_slice(&ng_cpu);
-                            self.build_dry_penalties(&history, &verify_block, !closed_thinking, prompt_len);
+                            self.build_dry_penalties(
+                                &history,
+                                &verify_block,
+                                !closed_thinking,
+                                prompt_len,
+                            );
                             self.encode_embed_tokens(&mut batch, &verify_block);
                             let (verify_batch, _) = {
                                 let t = Instant::now();
@@ -4671,7 +4956,8 @@ impl NanoEngine {
                                     sampler.active_top_k(),
                                     false,
                                 )?;
-                                self.last_encode_ms = t.elapsed().as_secs_f64().mul_add(1e3, self.last_encode_ms);
+                                self.last_encode_ms =
+                                    t.elapsed().as_secs_f64().mul_add(1e3, self.last_encode_ms);
                                 self.last_dispatches += u64::from(r.0.dispatch_count());
                                 r
                             };
@@ -4872,9 +5158,10 @@ impl NanoEngine {
         mut should_stop: impl FnMut() -> bool,
     ) -> crate::Result<GenerationReport> {
         let owned_bytes = image_bytes.to_vec();
-        let prep = tokio::task::spawn_blocking(move || PreparedImage::from_bytes(&owned_bytes, 1280))
-            .await
-            .map_err(|e| Error::InvalidArgument(format!("image prep join failed: {e}")))??;
+        let prep =
+            tokio::task::spawn_blocking(move || PreparedImage::from_bytes(&owned_bytes, 1280))
+                .await
+                .map_err(|e| Error::InvalidArgument(format!("image prep join failed: {e}")))??;
         self.ensure_vision_tower()?;
         let encoded = {
             let vis = self
@@ -4956,10 +5243,9 @@ impl NanoEngine {
 
         // Lazily load Region "aux" if present (optional swappable System One `LoRA` / `DecisionHead`).
         self.ensure_aux_region()?;
-        let (decision_head, has_s1_lora) = self
-            .aux
-            .as_ref()
-            .map_or((None, false), |aux| (aux.decision_head.clone(), aux.has_lora));
+        let (decision_head, has_s1_lora) = self.aux.as_ref().map_or((None, false), |aux| {
+            (aux.decision_head.clone(), aux.has_lora)
+        });
 
         let saved_loop_depth = self.loop_depth;
         self.loop_depth = 1; // System One uses a single causal prefill pass
@@ -4976,8 +5262,8 @@ impl NanoEngine {
                 .collect();
 
             for q in &questions {
-                let use_dh = decision_head.is_some()
-                    && q.options.len() > SYSTEM_ONE_LM_HEAD_MAX_OPTIONS;
+                let use_dh =
+                    decision_head.is_some() && q.options.len() > SYSTEM_ONE_LM_HEAD_MAX_OPTIONS;
 
                 if !use_dh && q.options.len() > SYSTEM_ONE_LM_HEAD_MAX_OPTIONS {
                     return Err(Error::InvalidArgument(format!(
@@ -5035,8 +5321,9 @@ impl NanoEngine {
                         if !encoded_images.is_empty() {
                             for (t, &id) in chunk.iter().enumerate() {
                                 if id == IMAGE_TOKEN_ID && img_cursor + WIDTH <= flat_embeds.len() {
-                                    h_slice[t * WIDTH..(t + 1) * WIDTH]
-                                        .copy_from_slice(&flat_embeds[img_cursor..img_cursor + WIDTH]);
+                                    h_slice[t * WIDTH..(t + 1) * WIDTH].copy_from_slice(
+                                        &flat_embeds[img_cursor..img_cursor + WIDTH],
+                                    );
                                     img_cursor += WIDTH;
                                 }
                             }
@@ -5046,10 +5333,12 @@ impl NanoEngine {
                             && let Some(head) = decision_head.as_ref()
                         {
                             let last_off = (chunk.len() - 1) * WIDTH;
-                            h_slice[last_off..last_off + WIDTH].copy_from_slice(&head.decision_slot);
+                            h_slice[last_off..last_off + WIDTH]
+                                .copy_from_slice(&head.decision_slot);
                         }
                         if !encoded_images.is_empty() {
-                            let r_slice = &mut self.rope_rows_buf.as_mut_slice::<[u32; 4]>()[..chunk.len()];
+                            let r_slice =
+                                &mut self.rope_rows_buf.as_mut_slice::<[u32; 4]>()[..chunk.len()];
                             r_slice.copy_from_slice(&pos3d[start..end]);
                         }
                     }
@@ -5066,9 +5355,9 @@ impl NanoEngine {
                 }
 
                 let probs = if use_dh {
-                    let head = decision_head.as_ref().ok_or_else(|| {
-                        Error::InvalidArgument("missing DecisionHead".into())
-                    })?;
+                    let head = decision_head
+                        .as_ref()
+                        .ok_or_else(|| Error::InvalidArgument("missing DecisionHead".into()))?;
                     let last_chunk_len = (total_len - 1) % self.profile.prefill_rows + 1;
                     let last_row_off = (last_chunk_len - 1) * WIDTH * 4;
                     let payload = self.artifact.payload_buffer.clone();
@@ -5126,18 +5415,10 @@ impl NanoEngine {
     /// images, using `EmbeddingHead` in `Region "aux"` when packed or the final-RMSNorm last-token
     /// representation natively.
     #[expect(unsafe_code)]
-    pub fn embed(
-        &mut self,
-        text: &str,
-        images: &[Vec<u8>],
-        dim: usize,
-    ) -> crate::Result<Vec<f32>> {
+    pub fn embed(&mut self, text: &str, images: &[Vec<u8>], dim: usize) -> crate::Result<Vec<f32>> {
         let encoded_images = self.encode_images_lazy(images)?;
         self.ensure_aux_region()?;
-        let head = self
-            .aux
-            .as_ref()
-            .and_then(|a| a.embedding_head.clone());
+        let head = self.aux.as_ref().and_then(|a| a.embedding_head.clone());
 
         let saved_loop_depth = self.loop_depth;
         self.loop_depth = 1;
@@ -5187,7 +5468,8 @@ impl NanoEngine {
                         h_slice[last_off..last_off + WIDTH].copy_from_slice(&h.embedding_slot);
                     }
                     if !encoded_images.is_empty() {
-                        let r_slice = &mut self.rope_rows_buf.as_mut_slice::<[u32; 4]>()[..chunk.len()];
+                        let r_slice =
+                            &mut self.rope_rows_buf.as_mut_slice::<[u32; 4]>()[..chunk.len()];
                         r_slice.copy_from_slice(&pos3d[start..end]);
                     }
                 }

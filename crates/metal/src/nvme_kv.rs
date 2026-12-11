@@ -405,7 +405,10 @@ impl QsaNvmeKvStore {
             if layer.spilled[p].is_none() {
                 continue;
             }
-            let score = layer.centroids.get(p).map_or(0.0, |c| score_centroid(&q_kv, c));
+            let score = layer
+                .centroids
+                .get(p)
+                .map_or(0.0, |c| score_centroid(&q_kv, c));
             scored.push((score, p as u32));
         }
 
@@ -524,8 +527,11 @@ impl QsaNvmeKvStore {
                 unsafe { (dst_k.as_mut_slice::<u8>(), dst_v.as_mut_slice::<u8>()) };
             for &(slot_idx, meta) in &misses {
                 let dst_off = slot_idx * page_bytes;
-                file.read_exact_at(&mut dst_k_bytes[dst_off..dst_off + page_bytes], meta.file_offset)
-                    .map_err(|e| Error::InvalidArgument(format!("NVMe KV read K failed: {e}")))?;
+                file.read_exact_at(
+                    &mut dst_k_bytes[dst_off..dst_off + page_bytes],
+                    meta.file_offset,
+                )
+                .map_err(|e| Error::InvalidArgument(format!("NVMe KV read K failed: {e}")))?;
                 file.read_exact_at(
                     &mut dst_v_bytes[dst_off..dst_off + page_bytes],
                     meta.file_offset + page_bytes as u64,

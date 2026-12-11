@@ -77,7 +77,11 @@ impl Upload {
             self.offset = start + size;
         } else {
             // Only advance once the chunk exists, so a failed allocation leaves `chunk` valid.
-            let next = if self.chunks.is_empty() { 0 } else { self.chunk + 1 };
+            let next = if self.chunks.is_empty() {
+                0
+            } else {
+                self.chunk + 1
+            };
             if next == self.chunks.len() {
                 self.chunks
                     .push(MetalBuffer::empty(device, UPLOAD_CHUNK.max(size))?);
@@ -396,7 +400,8 @@ impl CommandBatch {
 
     /// Seal after an encoding failure, recording it so the commit reports it instead of `Ok`.
     fn seal_failed(&mut self, error: &Error) {
-        self.completion.fail(Error::CommandBuffer(error.to_string()));
+        self.completion
+            .fail(Error::CommandBuffer(error.to_string()));
         self.seal();
     }
 
