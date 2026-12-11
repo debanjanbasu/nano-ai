@@ -437,6 +437,20 @@ impl QsaNvmeKvStore {
             return Ok(0);
         }
         let page_bytes = self.page_buffer_bytes();
+        let need = page_ids.len().checked_mul(page_bytes).ok_or_else(|| {
+            Error::InvalidArgument(format!(
+                "fetch_pages_into: {} pages x {page_bytes} bytes overflows usize",
+                page_ids.len()
+            ))
+        })?;
+        if dst_k.length() < need || dst_v.length() < need {
+            return Err(Error::InvalidArgument(format!(
+                "fetch_pages_into destination too small: {} pages need {need} bytes per buffer (dst_k {} bytes, dst_v {} bytes)",
+                page_ids.len(),
+                dst_k.length(),
+                dst_v.length()
+            )));
+        }
         let mut misses: Vec<(usize, SpilledPage)> = Vec::new();
         let mut loaded_tokens = 0_u32;
 

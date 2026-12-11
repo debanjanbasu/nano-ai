@@ -78,16 +78,6 @@ impl PreparedImage {
         self.merged_h() * self.merged_w()
     }
 
-    /// Expected token count after MGVB compression (`min(native_tokens, 512)`).
-    #[must_use]
-    pub const fn compact_tokens(&self) -> usize {
-        let native = self.native_tokens();
-        if native > MGVB_BUDGET {
-            MGVB_BUDGET
-        } else {
-            native
-        }
-    }
 
     /// Decode and smart-resize an image from raw bytes (PNG/JPEG/WebP), matching `Yowie-2B`'s
     /// `prepare_model_image` + Yowie-2B `16×16` patcher (`max_pixels` capped for fast on-device `ViT`).

@@ -206,12 +206,6 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
         })
 }
 
-/// Lowercase hex SHA-256 of `bytes` (used by tests to mirror the pack-time payload hash).
-#[cfg(test)]
-#[expect(dead_code)]
-pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
-    hex(Sha256::digest(bytes).as_slice())
-}
 
 /// Transpose 4-byte streams `(b0, b1, b2, b3)` -> `[all b0, all b1, all b2, all b3]` for Zstd.
 #[must_use]
@@ -1132,6 +1126,9 @@ pub fn zstd_decompress_with_dict(data: &[u8], dict: &[u8], limit: usize) -> crat
 fn expected_tensor_bytes(desc: &TensorDescriptor) -> Option<(usize, usize)> {
     let [rows, cols] = desc.shape;
     let mul = |a: usize, b: usize| a.checked_mul(b);
+    if matches!(desc.dtype, TensorDtype::Int4G64 | TensorDtype::Int3G64) && cols % 2 != 0 {
+        return None;
+    }
     match desc.dtype {
         TensorDtype::Int4G64 => {
             let groups = cols.div_ceil(64);

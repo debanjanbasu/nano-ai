@@ -159,9 +159,14 @@ pub unsafe extern "C" fn nano_ai_run(
 
 /// Warm-open `Yowie-2B` in `model_dir` ahead of user submission.
 ///
+/// `_typed` is reserved and currently unused: Swift passes the prompt text typed so
+/// far, but warming only opens the engine — it does not prefill any of that text
+/// (the next `nano_ai_run` still prefills the full prompt). Do not rely on prefill.
+///
 /// # Safety
 ///
-/// `model_dir` and `_typed` must be valid NUL-terminated strings.
+/// `model_dir` must be a valid NUL-terminated string. `_typed` may be null or a
+/// valid NUL-terminated string; its contents are ignored.
 #[expect(unsafe_code)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nano_ai_warm(model_dir: *const c_char, _typed: *const c_char) -> bool {

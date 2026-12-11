@@ -44,33 +44,25 @@ fn decode_request_body(body: Vec<u8>, content_encoding: &str) -> std::io::Result
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
 }
 
-fn encode_json_payload(
-    body: &serde_json::Value,
-    accept_encoding: &str,
-) -> (Vec<u8>, Option<&'static str>) {
-    let payload = serde_json::to_vec(body).unwrap_or_default();
-    let has_token = |target: &str| {
-        accept_encoding.split(',').any(|part| {
-            part.split(';')
-                .next()
-                .is_some_and(|tok| tok.trim().eq_ignore_ascii_case(target))
-        })
-    };
-    if has_token("zstd-dict")
-        && let Ok(compressed) = nano_engine::artifact::zstd_compress_with_dict(
-            &payload,
-            nano_engine::artifact::http_zstd_dict(),
-            3,
-        )
-    {
-        return (compressed, Some("zstd-dict"));
-    }
-    if has_token("zstd")
-        && let Ok(compressed) = nano_engine::artifact::zstd_compress_with_dict(&payload, &[], 3)
-    {
-        return (compressed, Some("zstd"));
-    }
-    (payload, None)
+fn encoding_acceptable(accept_encoding: &str, target: &str) -> bool {
+    accept_encoding.split(',').any(|part| {
+        let mut segments = part.split(';');
+        let Some(tok) = segments.next() else {
+            return false;
+        };
+        if !tok.trim().eq_ignore_ascii_case(target) {
+            return false;
+        }
+        for param in segments {
+            if let Some((k, v)) = param.trim().split_once('=')
+                && k.trim().eq_ignore_ascii_case("q")
+                && v.trim().parse::<f64>().is_ok_and(|q| q <= 0.0)
+            {
+                return false;
+            }
+        }
+        true
+    })
 }
 
 async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
@@ -248,8 +240,18 @@ async fn write_json_response<W: tokio::io::AsyncWrite + Unpin>(
     keep_alive: bool,
 ) -> std::io::Result<()> {
     use tokio::io::AsyncWriteExt as _;
-    let (payload, enc) = encode_json_payload(body, accept_encoding);
     let conn = if keep_alive { "keep-alive" } else { "close" };
+    let (status, payload, enc) = match encode_json_payload(body, accept_encoding) {
+        Ok((payload, enc)) => (status, payload, enc),
+        Err(e) => {
+            eprintln!("json encode failed: {e}");
+            (
+                "500 Internal Server Error",
+                br#"{"error":{"message":"internal server error","type":"server_error"}}"#.to_vec(),
+                None,
+            )
+        }
+    };
     let mut head = format!(
         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {conn}\r\n",
         payload.len()
@@ -325,7 +327,6 @@ fn extract_inline_images(v: &serde_json::Value) -> Result<Vec<Vec<u8>>, &'static
 }
 
 struct ChatInput {
-    user_prompt: String,
     formatted_prompt: String,
     image_bytes: Option<Vec<u8>>,
     stream: bool,
@@ -398,20 +399,27 @@ fn parse_chat_body(body: &[u8]) -> Result<ChatInput, &'static str> {
             let _ = write!(formatted, "<|im_start|>{role}\n{content}<|im_end|>\n");
         }
     }
-    let user_prompt = user_parts.join("\n").trim().to_owned();
-    if user_prompt.is_empty() {
+    if user_parts.iter().all(|p| p.trim().is_empty()) {
         return Err("prompt cannot be empty");
     }
     formatted.push_str("<|im_start|>assistant\n<think>\n");
 
     let mut params = SamplingParams::default();
-    if let Some(t) = v.get("temperature").and_then(serde_json::Value::as_f64) {
+    if let Some(tv) = v.get("temperature") {
+        let t = tv
+            .as_f64()
+            .filter(|t| t.is_finite() && *t >= 0.0)
+            .ok_or("`temperature` must be a non-negative number")?;
         params.temperature = t as f32;
         if params.temperature <= 0.0 {
             params.top_k = 1;
         }
     }
-    if let Some(p) = v.get("top_p").and_then(serde_json::Value::as_f64) {
+    if let Some(pv) = v.get("top_p") {
+        let p = pv
+            .as_f64()
+            .filter(|p| p.is_finite() && *p > 0.0 && *p <= 1.0)
+            .ok_or("`top_p` must be a number in (0, 1]")?;
         params.top_p = p as f32;
     }
 
@@ -434,7 +442,6 @@ fn parse_chat_body(body: &[u8]) -> Result<ChatInput, &'static str> {
     };
 
     Ok(ChatInput {
-        user_prompt,
         formatted_prompt: formatted,
         image_bytes,
         stream,
@@ -496,6 +503,23 @@ fn format_sse_chunk(delta: &serde_json::Value, finish_reason: Option<&str>) -> S
         }],
     });
     format!("data: {chunk}\n\n")
+}
+
+fn parse_dimensions(v: &serde_json::Value) -> Result<usize, &'static str> {
+    match v.get("dimensions") {
+        None => Ok(2048),
+        Some(d) => {
+            let n = d.as_u64().or_else(|| {
+                d.as_f64()
+                    .filter(|f| f.is_finite() && *f >= 0.0 && f.fract() == 0.0)
+                    .map(|f| f as u64)
+            });
+            match n {
+                Some(n) if (64..=2048).contains(&n) => Ok(n as usize),
+                _ => Err("`dimensions` must be an integer between 64 and 2048"),
+            }
+        }
+    }
 }
 
 async fn handle_request<S: tokio::io::AsyncWrite + Unpin>(
@@ -577,7 +601,7 @@ async fn handle_request<S: tokio::io::AsyncWrite + Unpin>(
                         gen_handle
                             .generate_multimodal(
                                 img,
-                                input.user_prompt,
+                                input.formatted_prompt,
                                 max_tok,
                                 input.params,
                                 Some(piece_tx),
@@ -676,38 +700,93 @@ async fn handle_request<S: tokio::io::AsyncWrite + Unpin>(
                 let _ = stream.write_all(b"data: [DONE]\n\n").await;
                 let _ = stream.flush().await;
             } else {
-                let res = if let Some(img) = input.image_bytes {
-                    handle
-                        .generate_multimodal(img, input.user_prompt, input.max_tokens, input.params, None)
-                        .await
-                } else {
-                    handle
-                        .generate_text(input.formatted_prompt, input.max_tokens, input.params, None)
-                        .await
-                };
-                match res {
-                    Ok(rep) => {
-                        let (content, hit_stop) = trim_stops(&rep.text, &input.stops);
-                        let finish = if !hit_stop && rep.generated_tokens >= input.max_tokens {
+                // Drain pieces like streaming so a stop sequence is caught
+                // mid-generation; dropping `piece_rx` stops the engine,
+                // which still returns its GenerationReport.
+                let stops = input.stops.clone();
+                let max_tok = input.max_tokens;
+                let (piece_tx, mut piece_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+                let gen_handle = handle.clone();
+                let gen_task = tokio::spawn(async move {
+                    if let Some(img) = input.image_bytes {
+                        gen_handle
+                            .generate_multimodal(
+                                img,
+                                input.formatted_prompt,
+                                max_tok,
+                                input.params,
+                                Some(piece_tx),
+                            )
+                            .await
+                    } else {
+                        gen_handle
+                            .generate_text(
+                                input.formatted_prompt,
+                                max_tok,
+                                input.params,
+                                Some(piece_tx),
+                            )
+                            .await
+                    }
+                });
+                let hold = stops
+                    .iter()
+                    .map(String::len)
+                    .max()
+                    .unwrap_or(0)
+                    .saturating_sub(1);
+                let mut pending = String::new();
+                while let Some(piece) = piece_rx.recv().await {
+                    pending.push_str(&piece);
+                    let (_, hit) = trim_stops(&pending, &stops);
+                    if hit {
+                        break;
+                    }
+                    let mut split = pending.len().saturating_sub(hold);
+                    while !pending.is_char_boundary(split) {
+                        split -= 1;
+                    }
+                    pending = pending[split..].to_owned();
+                }
+                drop(piece_rx);
+                match gen_task.await {
+                    Ok(Ok(rep)) => {
+                        let (content, hit_stop) = trim_stops(&rep.text, &stops);
+                        let finish = if !hit_stop && rep.generated_tokens >= max_tok {
                             "length"
                         } else {
                             "stop"
                         };
                         let body = build_chat_json(&content, &rep, finish);
-                        let _ = write_json_response(
+                        if write_json_response(
                             stream,
                             "200 OK",
                             &body,
                             &req.accept_encoding,
                             req.keep_alive,
                         )
-                        .await;
+                        .await
+                        .is_err()
+                        {
+                            return;
+                        }
                     }
-                    Err(e) => {
+                    Ok(Err(e)) => {
                         let _ = write_json_response(
                             stream,
                             "500 Internal Server Error",
                             &engine_error_body(&e),
+                            &req.accept_encoding,
+                            req.keep_alive,
+                        )
+                        .await;
+                    }
+                    Err(e) => {
+                        eprintln!("chat completion failed: {e}");
+                        let _ = write_json_response(
+                            stream,
+                            "500 Internal Server Error",
+                            &serde_json::json!({"error": {"message": "internal engine error", "type": "server_error"}}),
                             &req.accept_encoding,
                             req.keep_alive,
                         )
@@ -775,21 +854,20 @@ async fn handle_request<S: tokio::io::AsyncWrite + Unpin>(
                 .await;
                 return;
             };
-            if v.get("dimensions").is_some_and(|d| !d.is_number()) {
-                let _ = write_json_response(
-                    stream,
-                    "400 Bad Request",
-                    &serde_json::json!({"error": {"message": "`dimensions` must be a number", "type": "invalid_request_error"}}),
-                    &req.accept_encoding,
-                    req.keep_alive,
-                )
-                .await;
-                return;
-            }
-            let dim = v
-                .get("dimensions")
-                .and_then(serde_json::Value::as_u64)
-                .map_or(2048, |d| (d as usize).clamp(64, 2048));
+            let dim = match parse_dimensions(&v) {
+                Ok(d) => d,
+                Err(msg) => {
+                    let _ = write_json_response(
+                        stream,
+                        "400 Bad Request",
+                        &serde_json::json!({"error": {"message": msg, "type": "invalid_request_error"}}),
+                        &req.accept_encoding,
+                        req.keep_alive,
+                    )
+                    .await;
+                    return;
+                }
+            };
             if let Some(input) = v.get("input")
                 && !input.is_string()
             {
@@ -861,6 +939,18 @@ async fn handle_request<S: tokio::io::AsyncWrite + Unpin>(
     }
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    bare.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
 /// Start the OpenAI-compatible HTTP server for `Yowie-2B`.
 pub async fn run_serve(args: &[String]) -> nano_engine::Result<()> {
     const READ_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -881,6 +971,14 @@ pub async fn run_serve(args: &[String]) -> nano_engine::Result<()> {
                 )));
             }
         }
+    }
+
+    if !is_loopback_host(&host) {
+        return Err(nano_engine::Error::InvalidArgument(format!(
+            "--host {host:?} is not loopback: this server is loopback-only \
+             (it only permits loopback Host headers), so a non-loopback bind \
+             can never serve ordinary requests"
+        )));
     }
 
     let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await?;
@@ -978,7 +1076,7 @@ mod tests {
             "stop": "END"
         });
         let parsed = parse_chat_body(&serde_json::to_vec(&body).unwrap()).unwrap();
-        assert_eq!(parsed.user_prompt, "What is this document?");
+        assert!(parsed.formatted_prompt.contains("What is this document?"));
         assert_eq!(parsed.image_bytes.as_deref(), Some(b"Hello".as_slice()));
         assert_eq!(parsed.max_tokens, 64);
         assert_eq!(parsed.stops, vec!["END".to_owned()]);
@@ -987,7 +1085,7 @@ mod tests {
     #[test]
     fn zstd_dict_response_roundtrip() {
         let v = serde_json::json!({"status": "ok", "model": "yowie-2b"});
-        let (bytes, enc) = encode_json_payload(&v, "gzip, zstd-dict");
+        let (bytes, enc) = encode_json_payload(&v, "gzip, zstd-dict").unwrap();
         assert_eq!(enc, Some("zstd-dict"));
         let decoded = decode_request_body(bytes, "zstd-dict").unwrap();
         assert_eq!(serde_json::from_slice::<serde_json::Value>(&decoded).unwrap(), v);

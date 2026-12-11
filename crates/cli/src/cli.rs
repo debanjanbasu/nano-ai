@@ -1,7 +1,6 @@
 //! Interactive CLI commands (`chat`, `systemone`, `embed`) and streaming terminal renderer for
 //! **`Yowie-2B`**.
 
-use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::PathBuf;
 
@@ -106,9 +105,9 @@ fn replace_boxed(input: &str, is_tty: bool) -> String {
             let rendered = unicodeit::replace(inner);
             if is_tty {
                 let badge = Style::new().bold().bright().green().for_stdout();
-                let _ = write!(out, "【 {} 】", badge.apply_to(rendered));
+                out.push_str(&format!("【 {} 】", badge.apply_to(rendered)));
             } else {
-                let _ = write!(out, "[ {rendered} ]");
+                out.push_str(&format!("[ {rendered} ]"));
             }
             rest = after.get(end_idx + 1..).unwrap_or_default();
         } else {
@@ -163,6 +162,7 @@ struct TerminalStreamer {
     code_lang: String,
     syntax_set: SyntaxSet,
     theme_set: ThemeSet,
+    write_error: Option<std::io::Error>,
 }
 
 impl TerminalStreamer {
@@ -178,7 +178,14 @@ impl TerminalStreamer {
         }
     }
 
+    fn take_error(&mut self) -> Option<std::io::Error> {
+        self.write_error.take()
+    }
+
     fn flush_line(&mut self, line: &str) {
+        if self.write_error.is_some() {
+            return;
+        }
         let is_tty = self.term.is_term();
         let trimmed = line.trim_start();
         if let Some(lang) = trimmed.strip_prefix("```") {
@@ -189,7 +196,7 @@ impl TerminalStreamer {
                     let border = Style::new().dim().for_stdout();
                     let _ = self.term.write_line(&format!("{}", border.apply_to("  ╰───")));
                 } else {
-                    let _ = self.term.write_line("```");
+                    self.note(self.term.write_line("```"));
                 }
             } else {
                 self.in_code_fence = true;
@@ -205,7 +212,7 @@ impl TerminalStreamer {
                         .term
                         .write_line(&format!("{}", border.apply_to(format!("  ╭─ {label} "))));
                 } else {
-                    let _ = self.term.write_line(line);
+                    self.note(self.term.write_line(line));
                 }
             }
             return;
@@ -226,29 +233,36 @@ impl TerminalStreamer {
                     let with_nl = format!("{line}\n");
                     if let Ok(ranges) = h.highlight_line(&with_nl, &self.syntax_set) {
                         let escaped = as_24_bit_terminal_escaped(&ranges, false);
-                        let _ = self.term.write_str(&format!("  │ {escaped}\x1b[0m"));
+                        self.note(self.term.write_str(&format!("  │ {escaped}\x1b[0m")));
                         return;
                     }
                 }
             }
-            let _ = self.term.write_line(line);
+            self.note(self.term.write_line(line));
             return;
         }
         let processed = preprocess_math_and_markdown(line, is_tty);
         if is_tty {
             let rendered = self.skin.inline(&processed);
-            let _ = self.term.write_line(&format!("{rendered}"));
+            self.note(self.term.write_line(&format!("{rendered}")));
         } else {
-            let _ = self.term.write_line(&processed);
+            self.note(self.term.write_line(&processed));
         }
     }
 
     fn push(&mut self, piece: &str) {
+        if self.write_error.is_some() {
+            return;
+        }
         self.pending_line.push_str(piece);
         while let Some(nl) = self.pending_line.find('\n') {
             let line: String = self.pending_line.drain(..nl).collect();
             self.pending_line.drain(..1);
             self.flush_line(&line);
+            if self.write_error.is_some() {
+                self.pending_line.clear();
+                return;
+            }
         }
     }
 
@@ -309,13 +323,15 @@ pub async fn run_chat(args: &[String]) -> nano_engine::Result<()> {
             let use_rich = !json_out && is_tty;
             let mut rich = use_rich.then(TerminalStreamer::new);
             let mut stdout = std::io::stdout();
+            let write_error = std::cell::RefCell::new(None::<std::io::Error>);
 
             let on_piece = |piece: &str| {
-                if let Some(ref mut streamer) = rich {
+                if let Some(streamer) = rich.as_mut() {
                     streamer.push(piece);
-                } else if !json_out {
-                    let _ = write!(stdout, "{piece}");
-                    let _ = stdout.flush();
+                } else if !json_out && write_error.borrow().is_none() {
+                    if let Err(e) = write!(stdout, "{piece}").and_then(|()| stdout.flush()) {
+                        *write_error.borrow_mut() = Some(e);
+                    }
                 }
             };
             let report = if let Some(bytes) = img_bytes.as_deref() {
@@ -325,10 +341,16 @@ pub async fn run_chat(args: &[String]) -> nano_engine::Result<()> {
                 let ids = engine.encode_text(&formatted)?;
                 engine.generate_ids_streaming(&ids, max_tokens, params, on_piece)?
             };
-            if let Some(ref mut streamer) = rich {
+            if let Some(streamer) = rich.as_mut() {
                 streamer.finish();
-            } else if !json_out {
-                println!();
+                if let Some(e) = streamer.take_error() {
+                    *write_error.borrow_mut() = Some(e);
+                }
+            } else if !json_out && write_error.borrow().is_none() {
+                // Not `println!()`: that panics on EPIPE when stdout is piped to `head`.
+                if let Err(e) = writeln!(stdout) {
+                    *write_error.borrow_mut() = Some(e);
+                }
             }
             Ok((
                 engine.device_name(),

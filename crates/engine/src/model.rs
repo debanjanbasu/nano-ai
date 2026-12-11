@@ -536,7 +536,7 @@ pub struct NanoEngine {
     mtp_h_buf: MetalBuffer,
     mtp_logits_buf: MetalBuffer,
     ane: AneState,
-    vision_ane_prog: Option<Result<Arc<nano_metal::ane::Program>, String>>,
+    vision_ane: Option<VisionAneState>,
     vision_ane_decision: Option<Result<(f64, f64, f32), String>>,
     rope_rows_buf: MetalBuffer,
     rot512_2048: SignedHadamard512,
@@ -787,7 +787,7 @@ impl NanoEngine {
             mtp_h_buf,
             mtp_logits_buf,
             ane,
-            vision_ane_prog: None,
+            vision_ane: None,
             vision_ane_decision: None,
             rope_rows_buf,
             artifact,
@@ -1210,12 +1210,20 @@ impl NanoEngine {
             .collect();
         if self.mtp.is_some() && ckpt.tokens.len() >= 2 {
             let (Some((mk, mv)), Some(mh)) = (&ckpt.mtp_kv, &ckpt.mtp_h_last) else {
+                eprintln!(
+                    "warning: prompt-cache persist skipped for checkpoint {idx}: MTP KV buffers missing"
+                );
                 return;
             };
             raw_bufs.extend([mk, mv, mh]);
         }
         let section_lens = self.checkpoint_section_lens(ckpt.tokens.len());
         if raw_bufs.len() != section_lens.len() {
+            eprintln!(
+                "warning: prompt-cache persist skipped for checkpoint {idx}: {} in-memory buffers vs {} checkpoint sections",
+                raw_bufs.len(),
+                section_lens.len()
+            );
             return;
         }
         let buffers = raw_bufs
@@ -3839,17 +3847,33 @@ impl NanoEngine {
         images: &[EncodedImage],
         prompt: &str,
     ) -> crate::Result<(Vec<u32>, Vec<[u32; 4]>, i32)> {
-        let mut prompt_ids = self.encode_text(&format!(
-            "<|im_start|>system\n{}<|im_end|>\n<|im_start|>user\n",
-            Self::DEFAULT_SYSTEM_PROMPT
-        ))?;
-        for img in images {
-            prompt_ids.push(VISION_START_ID);
-            prompt_ids.extend(std::iter::repeat_n(IMAGE_TOKEN_ID, img.token_count));
-            prompt_ids.push(VISION_END_ID);
-        }
-        let suffix = format!("{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n");
-        prompt_ids.extend(self.encode_text(&suffix)?);
+        const USER_MARKER: &str = "<|im_start|>user\n";
+        let prompt_ids = if let Some(marker_pos) = prompt.rfind(USER_MARKER) {
+            // Preformatted conversation (e.g. from the HTTP server): encode up to and including
+            // the final user marker, splice in the vision blocks, then encode the tail.
+            let head_end = marker_pos + USER_MARKER.len();
+            let mut ids = self.encode_text(&prompt[..head_end])?;
+            for img in images {
+                ids.push(VISION_START_ID);
+                ids.extend(std::iter::repeat_n(IMAGE_TOKEN_ID, img.token_count));
+                ids.push(VISION_END_ID);
+            }
+            ids.extend(self.encode_text(&prompt[head_end..])?);
+            ids
+        } else {
+            let mut ids = self.encode_text(&format!(
+                "<|im_start|>system\n{}<|im_end|>\n<|im_start|>user\n",
+                Self::DEFAULT_SYSTEM_PROMPT
+            ))?;
+            for img in images {
+                ids.push(VISION_START_ID);
+                ids.extend(std::iter::repeat_n(IMAGE_TOKEN_ID, img.token_count));
+                ids.push(VISION_END_ID);
+            }
+            let suffix = format!("{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n");
+            ids.extend(self.encode_text(&suffix)?);
+            ids
+        };
 
         let (flat_pos, rope_delta) = compute_mrope_positions(&prompt_ids, images);
         let pos3d: Vec<[u32; 4]> = flat_pos.as_chunks::<4>().0.to_vec();
@@ -3881,11 +3905,8 @@ impl NanoEngine {
         }
         if self.has_aux_region {
             self.aux = Some(LoraAdapter::open_aux_region(&self.ctx, &self.model_path)?);
-            return Ok(());
         }
-        Err(Error::InvalidArgument(
-            "this artifact does not include an \"aux\" region".into(),
-        ))
+        Ok(())
     }
 
     /// Encode one or more raw image blobs through lazy `Region "vision"` + MGVB (auto-offloading
@@ -3901,8 +3922,25 @@ impl NanoEngine {
             prepped.push(PreparedImage::from_bytes(raw, 1280)?);
         }
         self.ensure_vision_tower()?;
-        if self.vision_ane_prog.is_none() {
-            self.vision_ane_prog = Some(VisionAneState::compile_program());
+        if self.vision_ane.is_none() {
+            self.vision_ane = Some(VisionAneState::start());
+        }
+        // Non-blocking poll: a still-compiling program just means GPU encode for this call.
+        if matches!(self.vision_ane, Some(VisionAneState::Pending(_))) {
+            let state = self.vision_ane.take();
+            if let Some(VisionAneState::Pending(rx)) = state {
+                self.vision_ane = Some(match rx.try_recv() {
+                    Ok(Ok(prog)) => match VisionAneOffload::new(&self.ctx, &self.shaders, &prog) {
+                        Ok(offload) => VisionAneState::Ready(Box::new(offload)),
+                        Err(e) => VisionAneState::Off(e.to_string()),
+                    },
+                    Ok(Err(e)) => VisionAneState::Off(e.to_string()),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => VisionAneState::Pending(rx),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        VisionAneState::Off("vision ANE compile thread disconnected".into())
+                    }
+                });
+            }
         }
         let mut encoded = Vec::with_capacity(prepped.len());
         {
@@ -3910,21 +3948,22 @@ impl NanoEngine {
                 .vision
                 .as_mut()
                 .ok_or_else(|| Error::InvalidArgument("vision tower not loaded".into()))?;
-            let offload = match &self.vision_ane_prog {
-                Some(Ok(prog)) if !matches!(self.vision_ane_decision, Some(Err(_))) => {
-                    VisionAneOffload::new(&self.ctx, &self.shaders, prog).ok()
+            let offload = match &self.vision_ane {
+                Some(VisionAneState::Ready(off))
+                    if !matches!(self.vision_ane_decision, Some(Err(_))) =>
+                {
+                    Some(off.as_ref())
                 }
                 _ => None,
             };
             if self.vision_ane_decision.is_none()
-                && let Some(off) = offload.as_ref()
+                && let Some(off) = offload
             {
                 let calib_tokens = (prepped[0].num_patches() as u32).clamp(64, 1024);
                 let res = vis.calibrate_ane(&self.ctx, off, calib_tokens)?;
                 self.vision_ane_decision = Some(res);
             }
             let active_ane = offload
-                .as_ref()
                 .filter(|_| matches!(self.vision_ane_decision, Some(Ok(_))));
             for img in &prepped {
                 encoded.push(vis.encode_with_ane(&self.ctx, img, active_ane)?);
@@ -4097,6 +4136,30 @@ impl NanoEngine {
         mut should_stop: impl FnMut() -> bool,
     ) -> crate::Result<GenerationReport> {
         let max_new_tokens = max_new_tokens.min(MAX_CONTEXT_TOKENS.saturating_sub(self.position));
+        if max_new_tokens == 0 {
+            self.active_tokens = prompt_ids[..self.position.min(prompt_ids.len())].to_vec();
+            let generated: Vec<u32> = Vec::new();
+            let (reasoning_text, text) = self.split_reasoning_and_text(&generated)?;
+            return Ok(GenerationReport {
+                text,
+                reasoning_text,
+                prompt_tokens: prompt_ids.len(),
+                cached_prefix_tokens,
+                generated_tokens: 0,
+                token_ids: generated,
+                prefill_ms,
+                decode_ms: 0.0,
+                prefill_tok_per_s: (prompt_ids.len() as f64) / (prefill_ms / 1000.0).max(1e-6),
+                decode_tok_per_s: 0.0,
+                speculative_rounds: 0,
+                drafted_tokens: 0,
+                accepted_tokens: 0,
+                ngram_accepted_tokens: 0,
+                decode_encode_ms: 0.0,
+                decode_cpu_ms: 0.0,
+                decode_dispatches: 0,
+            });
+        }
         let mut history = prompt_ids.to_vec();
         let mut stream_state = Vec::new();
         self.rep_penalty = 1.0;
@@ -4892,7 +4955,7 @@ impl NanoEngine {
         let encoded_images = self.encode_images_lazy(&req.images)?;
 
         // Lazily load Region "aux" if present (optional swappable System One `LoRA` / `DecisionHead`).
-        let _ = self.ensure_aux_region();
+        self.ensure_aux_region()?;
         let (decision_head, has_s1_lora) = self
             .aux
             .as_ref()
@@ -5070,7 +5133,7 @@ impl NanoEngine {
         dim: usize,
     ) -> crate::Result<Vec<f32>> {
         let encoded_images = self.encode_images_lazy(images)?;
-        let _ = self.ensure_aux_region();
+        self.ensure_aux_region()?;
         let head = self
             .aux
             .as_ref()

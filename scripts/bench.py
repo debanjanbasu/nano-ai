@@ -126,8 +126,18 @@ class NanoServer:
                 self.proc.kill()
 
 
+_request_errors: list[str] = []
+
+
 def ask(srv: Any, prompt: str, max_tokens: int, tps_list: list[float]) -> tuple[str, dict[str, Any]]:
-    resp, meta = srv.chat(prompt, max_tokens=max_tokens)
+    try:
+        resp, meta = srv.chat(prompt, max_tokens=max_tokens)
+    except Exception as e:
+        # One failed/timed-out request must not abort the whole bench: count the
+        # item incorrect (empty reply) and continue with the next one.
+        _request_errors.append(repr(e))
+        print(f"    [request error] {e!r} — item counts as incorrect", flush=True)
+        return "", {"wall_s": 0.0, "tok_s": 0.0, "prefill_tok_s": 0.0, "completion_tokens": 0, "error": repr(e)}
     if meta.get("tok_s", 0.0) > 0:
         tps_list.append(meta["tok_s"])
     return resp, meta
@@ -142,13 +152,39 @@ def extract_code_block(text: str, langs: tuple[str, ...]) -> str:
     return text.strip()
 
 
+def strip_fn_main(code: str) -> str:
+    """Remove every `fn main(...) { ... }` definition, keeping code before and after it.
+
+    Splitting at the first `fn main(` used to drop helper functions defined
+    after `main`; keeping `main` would clash with the test harness entry point.
+    """
+    out = code
+    while True:
+        m = re.search(r"\bfn\s+main\s*\([^)]*\)\s*(?:->\s*[^{]+)?\{", out)
+        if not m:
+            return out.strip()
+        depth = 0
+        end = None
+        for i in range(m.end() - 1, len(out)):
+            if out[i] == "{":
+                depth += 1
+            elif out[i] == "}":
+                depth -= 1
+                if depth == 0:
+                    end = i + 1
+                    break
+        if end is None:
+            return out.strip()
+        out = out[: m.start()] + out[end:]
+
+
 def run_rust_check(prompt: str, completion: str, tests: str, timeout_s: float = 12.0) -> tuple[bool, str]:
     code = extract_code_block(completion, ("rust", "rs"))
     m_fn = re.search(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(", prompt)
     fn_name = m_fn.group(1) if m_fn else ""
 
     if fn_name and re.search(rf"\bfn\s+{re.escape(fn_name)}\b", code):
-        cleaned = re.split(r"\bfn\s+main\s*\(", code)[0].strip()
+        cleaned = strip_fn_main(code)
         t_clean = re.sub(r"^\s*\}\s*", "\n", tests, count=1)
         preamble = "\n".join(ln for ln in prompt.splitlines() if ln.strip().startswith("use "))
         src = f"{preamble}\n{cleaned}\n{t_clean}\n"
@@ -269,11 +305,41 @@ def extract_boxed(text: str) -> str | None:
     return "".join(buf).strip() if depth == 0 else None
 
 
+def _expand_fracs(s: str) -> str:
+    """Expand `\\frac{X}{Y}` / `\\dfrac{X}{Y}` to `(X)/(Y)`, looping for nesting."""
+
+    def read_arg(text: str, j: int) -> tuple[str, int] | None:
+        while j < len(text) and text[j].isspace():
+            j += 1
+        if j >= len(text) or text[j] != "{":
+            return None
+        depth = 0
+        for k in range(j, len(text)):
+            if text[k] == "{":
+                depth += 1
+            elif text[k] == "}":
+                depth -= 1
+                if depth == 0:
+                    return text[j + 1 : k], k + 1
+        return None
+
+    while True:
+        m = re.search(r"\\d?frac(?![A-Za-z])", s)
+        if not m:
+            return s
+        a = read_arg(s, m.end())
+        b = read_arg(s, a[1]) if a else None
+        if not a or not b:
+            return s
+        s = s[: m.start()] + f"({a[0]})/({b[0]})" + s[b[1] :]
+
+
 def norm_math(s: str | None) -> str:
     if not s:
         return ""
     s = s.strip().replace("\\left", "").replace("\\right", "").replace("\\!", "")
     s = s.replace("\\,", "").replace("\\ ", "").replace("$", "").replace("\\dfrac", "\\frac")
+    s = _expand_fracs(s)
     s = re.sub(r"\\text\{([^}]*)\}", r"\1", s)
     s = re.sub(r"\s+", "", s)
     return s.rstrip(".")
@@ -357,6 +423,7 @@ def bench_model(
         "size_mib": round(model_path.stat().st_size / 1048576.0, 1),
     }
     tps_list: list[float] = []
+    _request_errors.clear()
     srv = NanoServer(bin_path, model_path)
     try:
         # 1. MultiPL-E Rust
@@ -610,8 +677,13 @@ def bench_model(
                 if not img_path.exists():
                     continue
                 total += 1
-                res = srv.system_one(img_path, "Attached financial document image.", questions)
-                pred = res["answers"]["doc_type"]["choice"]
+                try:
+                    res = srv.system_one(img_path, "Attached financial document image.", questions)
+                    pred = res["answers"]["doc_type"]["choice"]
+                except Exception as e:
+                    _request_errors.append(repr(e))
+                    print(f"    [s1   ] ERROR pred=None expected={expected} ({e!r})", flush=True)
+                    continue
                 passed += int(pred == expected)
             if total > 0:
                 out["system_one_financial_vision"] = {"passed": passed, "total": total, "acc": round(passed / total, 4)}
@@ -621,6 +693,8 @@ def bench_model(
 
     if tps_list:
         out["avg_tok_s"] = round(sum(tps_list) / len(tps_list), 2)
+    if _request_errors:
+        out["request_errors"] = len(_request_errors)
     return out
 
 

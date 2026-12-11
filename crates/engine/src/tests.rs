@@ -549,6 +549,46 @@ fn tampered_tensor_length_and_payload_sha256_reject_artifact_open() {
 }
 
 #[test]
+fn corrupt_aux_region_rejected_by_open_aux_region() {
+    let ctx = MetalContext::new().unwrap();
+    let tmp =
+        std::env::temp_dir().join(format!("yowie_aux_corrupt_test_{}.bin", std::process::id()));
+    write_yowie_artifact(
+        &tmp,
+        serde_json::json!({"architecture": "yowie-2b"}),
+        &[],
+        vec![
+            RegionInput {
+                name: "lm".into(),
+                tensors: BTreeMap::new(),
+                payload: vec![1_u8; 64],
+            },
+            RegionInput {
+                name: "aux".into(),
+                tensors: BTreeMap::new(),
+                payload: vec![42_u8; 64],
+            },
+        ],
+        0,
+    )
+    .unwrap();
+    // Flip a byte in the trailing (aux) region payload on disk; its recorded sha256 no longer matches.
+    let mut file_bytes = std::fs::read(&tmp).unwrap();
+    let last = file_bytes.len() - 1;
+    file_bytes[last] ^= 0xff;
+    std::fs::write(&tmp, &file_bytes).unwrap();
+    let err = match crate::lora::LoraAdapter::open_aux_region(&ctx, &tmp) {
+        Err(e) => e,
+        Ok(_) => panic!("corrupt aux region must fail open"),
+    };
+    assert!(
+        err.to_string().contains("sha256 mismatch"),
+        "corrupt aux must fail sha256 verification: {err}"
+    );
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[test]
 #[expect(unsafe_code)]
 fn lt2_bridge_and_halt_gate_gpu_matches_cpu() {
     let ctx = MetalContext::new().unwrap();

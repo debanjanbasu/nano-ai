@@ -73,7 +73,7 @@ impl Upload {
         size: usize,
     ) -> crate::Result<(u64, *mut u8)> {
         let start = self.offset.next_multiple_of(UPLOAD_ALIGN);
-        if self.chunk < self.chunks.len() && start + size <= UPLOAD_CHUNK {
+        if self.chunk < self.chunks.len() && start + size <= self.chunks[self.chunk].length() {
             self.offset = start + size;
         } else {
             // Only advance once the chunk exists, so a failed allocation leaves `chunk` valid.
@@ -81,6 +81,9 @@ impl Upload {
             if next == self.chunks.len() {
                 self.chunks
                     .push(MetalBuffer::empty(device, UPLOAD_CHUNK.max(size))?);
+            } else if self.chunks[next].length() < size {
+                // Recycled chunk too small for this request; replace it with one that fits.
+                self.chunks[next] = MetalBuffer::empty(device, UPLOAD_CHUNK.max(size))?;
             }
             self.chunk = next;
             self.offset = size;

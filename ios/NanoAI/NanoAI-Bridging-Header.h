@@ -5,6 +5,6 @@
 char *nano_ai_run(const char *model_dir, const char *prompt, const char *image_path,
                    uint32_t max_tokens);
 void nano_ai_free(char *report);
-/// Prefill the prompt up to the user's text so far ("" at launch: open the engine, pin the
-/// system turn), so the next `nano_ai_run` only prefills the rest.
+/// Open the engine in `model_dir` ahead of the next `nano_ai_run` call.
+/// `typed` is reserved/unused: warming does not prefill any of it.
 bool nano_ai_warm(const char *model_dir, const char *typed);

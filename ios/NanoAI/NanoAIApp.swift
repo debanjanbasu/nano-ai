@@ -31,8 +31,8 @@ private func runEngine(modelDir: String = documents, prompt: String, image: Stri
     }.value
 }
 
-/// Opens the engine on the engine thread ("" just opens it and pins the system turn), so Run
-/// only prefills what was typed since.
+/// Opens the engine on the engine thread ahead of Run. The typed text is
+/// currently unused by `nano_ai_warm` (no prefill is pinned).
 private func warmEngine(_ typed: String) async {
     await Task.detached(priority: .utility) {
         _ = documents.withCString { dir in typed.withCString { nano_ai_warm(dir, $0) } }
