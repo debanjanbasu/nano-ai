@@ -82,7 +82,18 @@ impl PreparedImage {
     /// Decode and smart-resize an image from raw bytes (PNG/JPEG/WebP), matching `Yowie-2B`'s
     /// `prepare_model_image` + Yowie-2B `16×16` patcher (`max_pixels` capped for fast on-device `ViT`).
     pub fn from_bytes(bytes: &[u8], max_long_edge: usize) -> crate::Result<Self> {
-        let img = image::load_from_memory(bytes)
+        // Internal decode safety bounds (dimension/alloc ceilings), applied before any
+        // resize; the model patch geometry below still caps the encoded grid.
+        let format = image::guess_format(bytes)
+            .map_err(|e| Error::InvalidArgument(format!("image decode failed: {e}")))?;
+        let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(16_384);
+        limits.max_image_height = Some(16_384);
+        limits.max_alloc = Some(512 << 20);
+        reader.limits(limits);
+        let img = reader
+            .decode()
             .map_err(|e| Error::InvalidArgument(format!("image decode failed: {e}")))?;
         let (orig_w, orig_h) = img.dimensions();
         let (orig_w, orig_h) = (orig_w.max(1) as usize, orig_h.max(1) as usize);
@@ -157,9 +168,6 @@ impl PreparedImage {
         })
     }
 
-    pub fn from_file(path: &Path, max_long_edge: usize) -> crate::Result<Self> {
-        Self::from_bytes(&std::fs::read(path)?, max_long_edge)
-    }
 }
 
 /// Encoded visual tokens (`[token_count, WIDTH=2048]`) + their 3D `(t, h, w)` coordinates.
@@ -371,6 +379,27 @@ fn read_f32_tensor(artifact: &MappedArtifact, name: &str) -> crate::Result<Vec<f
     }
 }
 
+/// Read an F32/BF16 tensor and require exactly `expected_elems` elements, so a short
+/// or oversized MGVB tensor fails here instead of panicking mid-matmul.
+fn read_f32_tensor_expected(
+    artifact: &MappedArtifact,
+    name: &str,
+    expected_elems: usize,
+) -> crate::Result<Vec<f32>> {
+    let d = artifact.descriptor(name)?;
+    crate::artifact::validate_tensor_descriptor(name, d)?;
+    let elems = d.shape[0].checked_mul(d.shape[1]).ok_or_else(|| {
+        Error::InvalidFormat(format!("MGVB tensor {name} shape product overflows"))
+    })?;
+    if elems != expected_elems {
+        return Err(Error::InvalidFormat(format!(
+            "MGVB tensor {name} shape {:?} holds {elems} elements, expected {expected_elems}",
+            d.shape
+        )));
+    }
+    read_f32_tensor(artifact, name)
+}
+
 fn matmul_row_major(x: &[f32], rows: usize, k: usize, w: &[f32], out_dim: usize) -> Vec<f32> {
     let mut y = vec![0.0_f32; rows * out_dim];
     for r in 0..rows {
@@ -434,10 +463,10 @@ fn apply_adapter_residual(
     adapter_tokens: &[f32],
     count: usize,
 ) -> crate::Result<Vec<f32>> {
-    let nw = read_f32_tensor(artifact, &format!("{prefix}.norm.weight"))?;
-    let nb = read_f32_tensor(artifact, &format!("{prefix}.norm.bias"))?;
-    let fc1 = read_f32_tensor(artifact, &format!("{prefix}.fc1.weight"))?;
-    let fc2 = read_f32_tensor(artifact, &format!("{prefix}.fc2.weight"))?;
+    let nw = read_f32_tensor_expected(artifact, &format!("{prefix}.norm.weight"), MGVB_ADAPTER_DIM)?;
+    let nb = read_f32_tensor_expected(artifact, &format!("{prefix}.norm.bias"), MGVB_ADAPTER_DIM)?;
+    let fc1 = read_f32_tensor_expected(artifact, &format!("{prefix}.fc1.weight"), MGVB_ADAPTER_DIM * 2 * MGVB_ADAPTER_DIM)?;
+    let fc2 = read_f32_tensor_expected(artifact, &format!("{prefix}.fc2.weight"), WIDTH * MGVB_ADAPTER_DIM * 2)?;
     let normed = layernorm_rows(adapter_tokens, count, MGVB_ADAPTER_DIM, &nw, &nb);
     let mut h = matmul_row_major(&normed, count, MGVB_ADAPTER_DIM, &fc1, MGVB_ADAPTER_DIM * 2);
     for v in &mut h {
@@ -452,7 +481,21 @@ fn run_mgvb(
     height: usize,
     width: usize,
 ) -> crate::Result<EncodedImage> {
-    let n = height * width;
+    if height == 0 || width == 0 {
+        return Err(Error::InvalidArgument("image grid is empty".into()));
+    }
+    let n = height.checked_mul(width).ok_or_else(|| {
+        Error::InvalidArgument("image grid overflows".into())
+    })?;
+    let expected_native = n.checked_mul(WIDTH).ok_or_else(|| {
+        Error::InvalidArgument("image grid overflows".into())
+    })?;
+    if native.len() != expected_native {
+        return Err(Error::InvalidFormat(format!(
+            "MGVB native embeddings hold {} elements, expected {expected_native} for {height}x{width} grid",
+            native.len()
+        )));
+    }
     if !artifact.header.tensors.contains_key("unimodel.mgvb.input_norm.weight") {
         return Ok(EncodedImage {
             token_count: n,
@@ -468,9 +511,9 @@ fn run_mgvb(
         });
     }
 
-    let in_norm_w = read_f32_tensor(artifact, "unimodel.mgvb.input_norm.weight")?;
-    let in_proj = read_f32_tensor(artifact, "unimodel.mgvb.input_proj.weight")?;
-    let null_q = read_f32_tensor(artifact, "unimodel.mgvb.null_query")?;
+    let in_norm_w = read_f32_tensor_expected(artifact, "unimodel.mgvb.input_norm.weight", WIDTH)?;
+    let in_proj = read_f32_tensor_expected(artifact, "unimodel.mgvb.input_proj.weight", MGVB_ADAPTER_DIM * WIDTH)?;
+    let null_q = read_f32_tensor_expected(artifact, "unimodel.mgvb.null_query", MGVB_ADAPTER_DIM)?;
 
     let normed = rmsnorm_rows(native, n, WIDTH, &in_norm_w);
     let adapter = matmul_row_major(&normed, n, WIDTH, &in_proj, MGVB_ADAPTER_DIM);
@@ -490,10 +533,10 @@ fn run_mgvb(
     }
 
     // 1. Global branch (`8` multi-head cross-attention tokens)
-    let g_queries = read_f32_tensor(artifact, "unimodel.mgvb.global_queries")?;
-    let g_qcond = read_f32_tensor(artifact, "unimodel.mgvb.global_query_condition.weight")?;
-    let g_key_w = read_f32_tensor(artifact, "unimodel.mgvb.global_key.weight")?;
-    let g_val_w = read_f32_tensor(artifact, "unimodel.mgvb.global_value.weight")?;
+    let g_queries = read_f32_tensor_expected(artifact, "unimodel.mgvb.global_queries", MGVB_GLOBAL * MGVB_ADAPTER_DIM)?;
+    let g_qcond = read_f32_tensor_expected(artifact, "unimodel.mgvb.global_query_condition.weight", MGVB_ADAPTER_DIM * MGVB_ADAPTER_DIM)?;
+    let g_key_w = read_f32_tensor_expected(artifact, "unimodel.mgvb.global_key.weight", MGVB_ADAPTER_DIM * MGVB_ADAPTER_DIM)?;
+    let g_val_w = read_f32_tensor_expected(artifact, "unimodel.mgvb.global_value.weight", MGVB_ADAPTER_DIM * MGVB_ADAPTER_DIM)?;
 
     let q_delta = matmul_row_major(&null_q, 1, MGVB_ADAPTER_DIM, &g_qcond, MGVB_ADAPTER_DIM);
     let mut cond_q = g_queries;
@@ -558,10 +601,10 @@ fn run_mgvb(
 
     // 2 & 3. Region (`64`, halo=1) & Fine (`440`, halo=0) segment-softmax branches
     let run_segment_branch = |prefix: &str, cells: &[SpatialCell], halo: usize| -> crate::Result<Vec<f32>> {
-        let val_w = read_f32_tensor(artifact, &format!("{prefix}_value.weight"))?;
-        let qry_w = read_f32_tensor(artifact, &format!("{prefix}_query.weight"))?;
-        let pos_w = read_f32_tensor(artifact, &format!("{prefix}_position.weight"))?;
-        let scr_w = read_f32_tensor(artifact, &format!("{prefix}_score.weight"))?;
+        let val_w = read_f32_tensor_expected(artifact, &format!("{prefix}_value.weight"), MGVB_ADAPTER_DIM * MGVB_ADAPTER_DIM)?;
+        let qry_w = read_f32_tensor_expected(artifact, &format!("{prefix}_query.weight"), MGVB_ADAPTER_DIM * MGVB_ADAPTER_DIM)?;
+        let pos_w = read_f32_tensor_expected(artifact, &format!("{prefix}_position.weight"), MGVB_ADAPTER_DIM * 4)?;
+        let scr_w = read_f32_tensor_expected(artifact, &format!("{prefix}_score.weight"), MGVB_ADAPTER_DIM)?;
 
         let q_bias = matmul_row_major(&null_q, 1, MGVB_ADAPTER_DIM, &qry_w, MGVB_ADAPTER_DIM);
         let v_all = matmul_row_major(&adapter, n, MGVB_ADAPTER_DIM, &val_w, MGVB_ADAPTER_DIM);
@@ -649,8 +692,8 @@ fn run_mgvb(
         ]);
     }
 
-    let gran_emb = read_f32_tensor(artifact, "unimodel.mgvb.granularity_embedding.weight")?;
-    let out_pos_w = read_f32_tensor(artifact, "unimodel.mgvb.output_position.weight")?;
+    let gran_emb = read_f32_tensor_expected(artifact, "unimodel.mgvb.granularity_embedding.weight", 3 * WIDTH)?;
+    let out_pos_w = read_f32_tensor_expected(artifact, "unimodel.mgvb.output_position.weight", WIDTH * 4)?;
     let decorate = |tokens: &mut [f32], pos_slice: &[[u32; 3]], gran: usize| {
         let g_row = &gran_emb[gran * WIDTH..(gran + 1) * WIDTH];
         for (i, &[t, h, w]) in pos_slice.iter().enumerate() {

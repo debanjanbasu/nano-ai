@@ -59,14 +59,12 @@ pub struct EngineStatus {
 enum AsyncEngineCommand {
     ChatText {
         prompt_text: String,
-        max_new_tokens: usize,
         params: SamplingParams,
         piece_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
         reply: tokio::sync::oneshot::Sender<crate::Result<GenerationReport>>,
     },
     ChatIds {
         prompt_ids: Vec<u32>,
-        max_new_tokens: usize,
         params: SamplingParams,
         piece_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
         reply: tokio::sync::oneshot::Sender<crate::Result<GenerationReport>>,
@@ -74,7 +72,6 @@ enum AsyncEngineCommand {
     Multimodal {
         image_bytes: Vec<u8>,
         prompt: String,
-        max_new_tokens: usize,
         params: SamplingParams,
         piece_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
         reply: tokio::sync::oneshot::Sender<crate::Result<GenerationReport>>,
@@ -103,7 +100,6 @@ enum AsyncEngineCommand {
     Agents {
         system_prompt: String,
         agent_prompts: Vec<String>,
-        max_new_tokens: usize,
         params: SamplingParams,
         event_tx: Option<tokio::sync::mpsc::UnboundedSender<AgentStreamEvent>>,
         reply: tokio::sync::oneshot::Sender<crate::Result<Vec<GenerationReport>>>,
@@ -155,7 +151,6 @@ impl AsyncEngineHandle {
                         match cmd {
                             AsyncEngineCommand::ChatText {
                                 prompt_text,
-                                max_new_tokens,
                                 params,
                                 piece_tx,
                                 reply,
@@ -165,7 +160,6 @@ impl AsyncEngineHandle {
                                         panic_to_error(
                                             catch_unwind(engine.generate_ids_streaming_async_stoppable(
                                                 &ids,
-                                                max_new_tokens,
                                                 params,
                                                 |piece| {
                                                     if let Some(tx) = &piece_tx {
@@ -183,7 +177,6 @@ impl AsyncEngineHandle {
                             }
                             AsyncEngineCommand::ChatIds {
                                 prompt_ids,
-                                max_new_tokens,
                                 params,
                                 piece_tx,
                                 reply,
@@ -191,7 +184,6 @@ impl AsyncEngineHandle {
                                 let res = panic_to_error(
                                     catch_unwind(engine.generate_ids_streaming_async_stoppable(
                                         &prompt_ids,
-                                        max_new_tokens,
                                         params,
                                         |piece| {
                                             if let Some(tx) = &piece_tx {
@@ -207,7 +199,6 @@ impl AsyncEngineHandle {
                             AsyncEngineCommand::Multimodal {
                                 image_bytes,
                                 prompt,
-                                max_new_tokens,
                                 params,
                                 piece_tx,
                                 reply,
@@ -216,7 +207,6 @@ impl AsyncEngineHandle {
                                     catch_unwind(engine.generate_multimodal_streaming_async_stoppable(
                                         &image_bytes,
                                         &prompt,
-                                        max_new_tokens,
                                         params,
                                         |piece| {
                                             if let Some(tx) = &piece_tx {
@@ -277,7 +267,6 @@ impl AsyncEngineHandle {
                             AsyncEngineCommand::Agents {
                                 system_prompt,
                                 agent_prompts,
-                                max_new_tokens,
                                 params,
                                 event_tx,
                                 reply,
@@ -311,7 +300,6 @@ impl AsyncEngineHandle {
                                         let rep = engine
                                             .generate_ids_streaming_async(
                                                 &ids,
-                                                max_new_tokens,
                                                 params.clone(),
                                                 |piece| {
                                                     if let Some(tx) = &event_tx {
@@ -400,7 +388,6 @@ impl AsyncEngineHandle {
     pub async fn generate_text(
         &self,
         prompt_text: String,
-        max_new_tokens: usize,
         params: SamplingParams,
         piece_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     ) -> crate::Result<GenerationReport> {
@@ -408,7 +395,6 @@ impl AsyncEngineHandle {
         self.tx
             .send(AsyncEngineCommand::ChatText {
                 prompt_text,
-                max_new_tokens,
                 params,
                 piece_tx,
                 reply: reply_tx,
@@ -424,7 +410,6 @@ impl AsyncEngineHandle {
     pub async fn generate_ids(
         &self,
         prompt_ids: Vec<u32>,
-        max_new_tokens: usize,
         params: SamplingParams,
         piece_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     ) -> crate::Result<GenerationReport> {
@@ -432,7 +417,6 @@ impl AsyncEngineHandle {
         self.tx
             .send(AsyncEngineCommand::ChatIds {
                 prompt_ids,
-                max_new_tokens,
                 params,
                 piece_tx,
                 reply: reply_tx,
@@ -449,7 +433,6 @@ impl AsyncEngineHandle {
         &self,
         image_bytes: Vec<u8>,
         prompt: String,
-        max_new_tokens: usize,
         params: SamplingParams,
         piece_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     ) -> crate::Result<GenerationReport> {
@@ -458,7 +441,6 @@ impl AsyncEngineHandle {
             .send(AsyncEngineCommand::Multimodal {
                 image_bytes,
                 prompt,
-                max_new_tokens,
                 params,
                 piece_tx,
                 reply: reply_tx,
@@ -524,7 +506,6 @@ impl AsyncEngineHandle {
         &self,
         system_prompt: String,
         agent_prompts: Vec<String>,
-        max_new_tokens: usize,
         params: SamplingParams,
         event_tx: Option<tokio::sync::mpsc::UnboundedSender<AgentStreamEvent>>,
     ) -> crate::Result<Vec<GenerationReport>> {
@@ -533,7 +514,6 @@ impl AsyncEngineHandle {
             .send(AsyncEngineCommand::Agents {
                 system_prompt,
                 agent_prompts,
-                max_new_tokens,
                 params,
                 event_tx,
                 reply: reply_tx,

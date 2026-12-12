@@ -12,7 +12,6 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-half.workspace = true
 bytemuck.workspace = true
 thiserror.workspace = true
 block2 = "0.6.2"

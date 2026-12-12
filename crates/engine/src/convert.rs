@@ -271,14 +271,20 @@ fn checked_shape_elements(shape: &[usize], name: &str) -> crate::Result<usize> {
 
 /// Split a safetensors shape into `[rows, cols]`, flattening trailing dims.
 fn matrix_shape(shape: &[usize], name: &str) -> crate::Result<[usize; 2]> {
-    let rows = *shape.first().ok_or_else(|| {
+    let mut dims = shape.iter();
+    let rows = *dims.next().ok_or_else(|| {
         Error::InvalidFormat(format!("tensor {name} has an empty shape"))
     })?;
-    let cols = if shape.len() > 1 {
-        shape[1..].iter().product()
-    } else {
-        1
-    };
+    if rows == 0 || dims.clone().any(|&d| d == 0) {
+        return Err(Error::InvalidFormat(format!(
+            "tensor {name} has a zero-sized dimension"
+        )));
+    }
+    let cols = dims.try_fold(1_usize, |acc, &d| {
+        acc.checked_mul(d).ok_or_else(|| {
+            Error::InvalidFormat(format!("tensor {name} shape product overflows"))
+        })
+    })?;
     Ok([rows, cols])
 }
 
@@ -546,52 +552,6 @@ fn run_matrix_jobs(
                 let outcome = (|| -> crate::Result<EncodedTensor> {
                     match &jobs[idx] {
                         MatrixJob::Int4(name) => {
-                            let int8_k = format!("{name}.int8");
-                            let scales_k = format!("{name}.scales");
-                            if let Some(pq) = prequant
-                                && pq.entries.contains_key(&int8_k)
-                                && pq.entries.contains_key(&scales_k)
-                            {
-                                let (weights, w_shape) = pq.read_bytes(&int8_k)?;
-                                let (scales, _) = pq.read_bytes(&scales_k)?;
-                                let [rows, cols] = <[usize; 2]>::try_from(w_shape.as_slice()).map_err(|_| {
-                                    Error::InvalidFormat(format!(
-                                        "prequant tensor {int8_k} is not 2-D"
-                                    ))
-                                })?;
-                                return Ok(EncodedTensor {
-                                    name: name.clone(),
-                                    dtype: TensorDtype::Int8Row,
-                                    shape: [rows, cols],
-                                    primary: weights.to_vec(),
-                                    aux: Some(scales.to_vec()),
-                                    rotated: false,
-                                });
-                            }
-                            let int3_c = format!("{name}.int3_codes");
-                            let int3_g = format!("{name}.int3_groups");
-                            if let Some(pq) = prequant
-                                && pq.entries.contains_key(&int3_c)
-                                && pq.entries.contains_key(&int3_g)
-                            {
-                                let (codes, c_shape) = pq.read_bytes(&int3_c)?;
-                                let (groups, _) = pq.read_bytes(&int3_g)?;
-                                let [rows, c_cols] = <[usize; 2]>::try_from(c_shape.as_slice())
-                                    .map_err(|_| {
-                                        Error::InvalidFormat(format!(
-                                            "prequant tensor {int3_c} is not 2-D"
-                                        ))
-                                    })?;
-                                let cols = (c_cols / nano_metal::projection::INT3_GROUP_BYTES) * 64;
-                                return Ok(EncodedTensor {
-                                    name: name.clone(),
-                                    dtype: TensorDtype::Int3G64,
-                                    shape: [rows, cols],
-                                    primary: codes.to_vec(),
-                                    aux: Some(groups.to_vec()),
-                                    rotated: false,
-                                });
-                            }
                             let codes_k = format!("{name}.codes");
                             let groups_k = format!("{name}.groups");
                             if let Some(pq) = prequant
@@ -601,7 +561,30 @@ fn run_matrix_jobs(
                                 let (codes, c_shape) = pq.read_bytes(&codes_k)?;
                                 let (groups, _) = pq.read_bytes(&groups_k)?;
                                 let [rows, c_cols] = matrix_shape(&c_shape, &codes_k)?;
-                                let cols = c_cols * 2;
+                                let cols = c_cols.checked_mul(2).ok_or_else(|| {
+                                    Error::InvalidFormat(format!(
+                                        "prequant tensor {codes_k} shape product overflows"
+                                    ))
+                                })?;
+                                if cols % 64 != 0 {
+                                    return Err(Error::InvalidFormat(format!(
+                                        "prequant tensor {codes_k} has {cols} columns, not a multiple of 64"
+                                    )));
+                                }
+                                let expected_aux = rows
+                                    .checked_mul(cols / 64)
+                                    .and_then(|groups| groups.checked_mul(4))
+                                    .ok_or_else(|| {
+                                        Error::InvalidFormat(format!(
+                                            "prequant tensor {groups_k} size overflows"
+                                        ))
+                                    })?;
+                                if groups.len() != expected_aux {
+                                    return Err(Error::InvalidFormat(format!(
+                                        "prequant tensor {groups_k} holds {} bytes, expected {expected_aux} for shape [{rows}, {cols}]",
+                                        groups.len()
+                                    )));
+                                }
                                 return Ok(EncodedTensor {
                                     name: name.clone(),
                                     dtype: TensorDtype::Int4G64,
@@ -642,6 +625,20 @@ fn run_matrix_jobs(
                             {
                                 let (raw, shape) = pq.read_bytes(name)?;
                                 let [rows, cols] = matrix_shape(&shape, name)?;
+                                let expected = rows
+                                    .checked_mul(cols)
+                                    .and_then(|elems| elems.checked_mul(2))
+                                    .ok_or_else(|| {
+                                        Error::InvalidFormat(format!(
+                                            "prequant tensor {name} size overflows"
+                                        ))
+                                    })?;
+                                if raw.len() != expected {
+                                    return Err(Error::InvalidFormat(format!(
+                                        "prequant tensor {name} holds {} bytes, expected {expected} for shape [{rows}, {cols}]",
+                                        raw.len()
+                                    )));
+                                }
                                 return Ok(EncodedTensor {
                                     name: name.clone(),
                                     dtype: TensorDtype::Bf16,
@@ -896,10 +893,37 @@ pub fn convert_yowie_2b(opts: &ConvertOptions) -> crate::Result<ConvertSummary> 
         let (hb, _) = read_lt2("halt_head.bias")?;
 
         lm_builder.push_f32("lt2.bridge_norm".into(), [bn.len(), 1], &bn);
-        lm_builder.push_bf16("lt2.bridge_down.weight".into(), [bd_sh[0], bd_sh[1]], &bd);
-        lm_builder.push_bf16("lt2.bridge_up.weight".into(), [bu_sh[0], bu_sh[1]], &bu);
-        let n_steps = sg_sh[0];
-        let step_dim = sg_sh[1];
+        let bd_shape = matrix_shape(&bd_sh, "bridge_down.weight")?;
+        let bu_shape = matrix_shape(&bu_sh, "bridge_up.weight")?;
+        let [n_steps, step_dim] = matrix_shape(&sg_sh, "step_gate")?;
+        let checked_elems = |shape: [usize; 2], key: &str| -> crate::Result<usize> {
+            shape[0].checked_mul(shape[1]).ok_or_else(|| {
+                Error::InvalidFormat(format!("tensor {key} shape product overflows"))
+            })
+        };
+        if bd.len() != checked_elems(bd_shape, "bridge_down.weight")? {
+            return Err(Error::InvalidFormat(format!(
+                "lt2 bridge_down.weight holds {} elements, expected {}",
+                bd.len(),
+                checked_elems(bd_shape, "bridge_down.weight")?
+            )));
+        }
+        if bu.len() != checked_elems(bu_shape, "bridge_up.weight")? {
+            return Err(Error::InvalidFormat(format!(
+                "lt2 bridge_up.weight holds {} elements, expected {}",
+                bu.len(),
+                checked_elems(bu_shape, "bridge_up.weight")?
+            )));
+        }
+        if sg.len() != checked_elems([n_steps, step_dim], "step_gate")? {
+            return Err(Error::InvalidFormat(format!(
+                "lt2 step_gate holds {} elements, expected {}",
+                sg.len(),
+                checked_elems([n_steps, step_dim], "step_gate")?
+            )));
+        }
+        lm_builder.push_bf16("lt2.bridge_down.weight".into(), bd_shape, &bd);
+        lm_builder.push_bf16("lt2.bridge_up.weight".into(), bu_shape, &bu);
         for s_idx in 0..n_steps {
             lm_builder.push_f32(
                 format!("lt2.step_gate.{s_idx}"),
@@ -977,10 +1001,32 @@ pub fn convert_yowie_2b(opts: &ConvertOptions) -> crate::Result<ConvertSummary> 
             }
             let (codes, c_sh) = pq.read_bytes(&ck)?;
             let (groups, _) = pq.read_bytes(&gk)?;
-            let rows = c_sh[0];
-            let cols = c_sh[1] * 2;
+            let [rows, c_cols] = matrix_shape(&c_sh, &ck)?;
+            let cols = c_cols.checked_mul(2).ok_or_else(|| {
+                Error::InvalidFormat(format!("prequant tensor {ck} shape product overflows"))
+            })?;
+            if cols % 64 != 0 {
+                return Err(Error::InvalidFormat(format!(
+                    "prequant tensor {ck} has {cols} columns, not a multiple of 64"
+                )));
+            }
             let ng = cols / 64;
-            let mut out = vec![0.0_f32; rows * cols];
+            let expected_groups = rows
+                .checked_mul(ng)
+                .and_then(|groups| groups.checked_mul(4))
+                .ok_or_else(|| {
+                    Error::InvalidFormat(format!("prequant tensor {gk} size overflows"))
+                })?;
+            if groups.len() != expected_groups {
+                return Err(Error::InvalidFormat(format!(
+                    "prequant tensor {gk} holds {} bytes, expected {expected_groups} for shape [{rows}, {cols}]",
+                    groups.len()
+                )));
+            }
+            let elems = rows.checked_mul(cols).ok_or_else(|| {
+                Error::InvalidFormat(format!("prequant tensor {ck} shape product overflows"))
+            })?;
+            let mut out = vec![0.0_f32; elems];
             for r in 0..rows {
                 for g in 0..ng {
                     let g_off = (r * ng + g) * 4;
@@ -1012,6 +1058,13 @@ pub fn convert_yowie_2b(opts: &ConvertOptions) -> crate::Result<ConvertSummary> 
                         }
                     }
                     let (awq, _) = pq.read_f32(&k)?;
+                    if orig.len() != awq.len() {
+                        return Err(Error::InvalidFormat(format!(
+                            "prequant tensor {k} holds {} elements, expected {} to match the model tensor",
+                            awq.len(),
+                            orig.len()
+                        )));
+                    }
                     Ok(Some(
                         orig.iter()
                             .zip(&awq)
@@ -1027,8 +1080,23 @@ pub fn convert_yowie_2b(opts: &ConvertOptions) -> crate::Result<ConvertSummary> 
                     (s_mlp.as_deref(), dequant_pq_int4(pq, &up_name)?)
                 {
                     let (up_orig, up_sh) = model.read_f32(&up_name)?;
-                    let ffn = up_sh[0];
-                    let cols = up_sh[1];
+                    let [ffn, cols] = matrix_shape(&up_sh, &up_name)?;
+                    let expected_elems = ffn.checked_mul(cols).ok_or_else(|| {
+                        Error::InvalidFormat(format!("tensor {up_name} shape product overflows"))
+                    })?;
+                    if up_orig.len() != expected_elems || up_pq.len() != expected_elems {
+                        return Err(Error::InvalidFormat(format!(
+                            "tensor {up_name} holds {} elements (prequant {}), expected {expected_elems} for shape [{ffn}, {cols}]",
+                            up_orig.len(),
+                            up_pq.len()
+                        )));
+                    }
+                    if sm.len() < cols {
+                        return Err(Error::InvalidFormat(format!(
+                            "tensor {up_name} scale holds {} elements, expected at least {cols}",
+                            sm.len()
+                        )));
+                    }
                     let mut sd = vec![1.0_f32; ffn];
                     for r in 0..ffn {
                         let mut num = 0.0_f64;
@@ -1058,9 +1126,31 @@ pub fn convert_yowie_2b(opts: &ConvertOptions) -> crate::Result<ConvertSummary> 
                 if let Some((a_key, b_key)) = s1.find_ab(&full_base) {
                     let (mut a_vals, a_sh) = s1.file.read_f32(&a_key)?;
                     let (b_vals, b_sh) = s1.file.read_f32(&b_key)?;
-                    let r = a_sh[0];
-                    let in_dim = a_sh[1];
-                    let out_dim = b_sh[0];
+                    let [r, in_dim] = matrix_shape(&a_sh, &a_key)?;
+                    let [out_dim, b_rank] = matrix_shape(&b_sh, &b_key)?;
+                    if b_rank != r {
+                        return Err(Error::InvalidFormat(format!(
+                            "LoRA {b_key} shape [{out_dim}, {b_rank}] rank does not match {a_key} rank {r}"
+                        )));
+                    }
+                    let a_elems = r.checked_mul(in_dim).ok_or_else(|| {
+                        Error::InvalidFormat(format!("LoRA {a_key} shape product overflows"))
+                    })?;
+                    let b_elems = out_dim.checked_mul(r).ok_or_else(|| {
+                        Error::InvalidFormat(format!("LoRA {b_key} shape product overflows"))
+                    })?;
+                    if a_vals.len() != a_elems {
+                        return Err(Error::InvalidFormat(format!(
+                            "LoRA {a_key} holds {} elements, expected {a_elems} for shape [{r}, {in_dim}]",
+                            a_vals.len()
+                        )));
+                    }
+                    if b_vals.len() != b_elems {
+                        return Err(Error::InvalidFormat(format!(
+                            "LoRA {b_key} holds {} elements, expected {b_elems} for shape [{out_dim}, {r}]",
+                            b_vals.len()
+                        )));
+                    }
                     // Fold exact AWQ input scale into `A` columns (`x_awq = x / s`, so `A_awq = A * s`).
                     let in_scale: Option<&[f32]> = match target_name {
                         "q_proj" | "k_proj" | "v_proj" | "in_proj_qkv" | "in_proj_z" => s_in.as_deref(),
@@ -1071,6 +1161,11 @@ pub fn convert_yowie_2b(opts: &ConvertOptions) -> crate::Result<ConvertSummary> 
                     };
                     if let Some(sc) = in_scale {
                         let slen = sc.len();
+                        if slen == 0 {
+                            return Err(Error::InvalidFormat(format!(
+                                "LoRA {a_key} input scale for {target_name} is empty"
+                            )));
+                        }
                         for k in 0..r {
                             for c in 0..in_dim {
                                 a_vals[k * in_dim + c] *= sc[c % slen];
@@ -1084,7 +1179,15 @@ pub fn convert_yowie_2b(opts: &ConvertOptions) -> crate::Result<ConvertSummary> 
                     } else {
                         None
                     };
-                    let mut b_t = vec![0.0_f32; r * out_dim];
+                    if let Some(sd) = out_div
+                        && sd.len() < out_dim
+                    {
+                        return Err(Error::InvalidFormat(format!(
+                            "LoRA {b_key} output scale holds {} elements, expected at least {out_dim}",
+                            sd.len()
+                        )));
+                    }
+                    let mut b_t = vec![0.0_f32; b_elems];
                     for o in 0..out_dim {
                         let div = out_div.map_or(1.0, |sd| sd[o]);
                         for k in 0..r {
@@ -1126,7 +1229,8 @@ pub fn convert_yowie_2b(opts: &ConvertOptions) -> crate::Result<ConvertSummary> 
             let (b, _) = model.read_f32("model.visual.patch_embed.proj.bias")?;
             vis_builder.push_f32("model.visual.patch_embed.proj.bias".into(), [b.len(), 1], &b);
             let (pe, pe_sh) = model.read_f32("model.visual.pos_embed.weight")?;
-            vis_builder.push_bf16("model.visual.pos_embed.weight".into(), [pe_sh[0], pe_sh[1]], &pe);
+            let pe_shape = matrix_shape(&pe_sh, "model.visual.pos_embed.weight")?;
+            vis_builder.push_bf16("model.visual.pos_embed.weight".into(), pe_shape, &pe);
         }
 
         // 24 Yowie-2B ViT blocks: INT4_G64 for fused `attn.qkv`, INT3_G64 (`3.50 bpw`) for proj/MLP.

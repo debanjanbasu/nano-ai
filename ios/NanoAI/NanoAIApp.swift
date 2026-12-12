@@ -14,16 +14,16 @@ private let documents = FileManager.default.urls(for: .documentDirectory, in: .u
 /// Runs one prompt on a background thread and returns the engine's JSON report. Keeps the screen
 /// awake meanwhile: a locked (backgrounded) app may not submit GPU work.
 @MainActor
-private func runEngine(modelDir: String = documents, prompt: String, image: String?, maxTokens: UInt32) async -> String {
+private func runEngine(modelDir: String = documents, prompt: String, image: String?) async -> String {
     UIApplication.shared.isIdleTimerDisabled = true
     defer { UIApplication.shared.isIdleTimerDisabled = false }
     return await Task.detached(priority: .userInitiated) {
         let report = modelDir.withCString { dir in
             prompt.withCString { text in
                 if let image {
-                    return image.withCString { nano_ai_run(dir, text, $0, maxTokens) }
+                    return image.withCString { nano_ai_run(dir, text, $0) }
                 }
-                return nano_ai_run(dir, text, nil, maxTokens)
+                return nano_ai_run(dir, text, nil)
             }
         }
         defer { nano_ai_free(report) }
@@ -60,7 +60,7 @@ struct ContentView: View {
             Button(running ? "Running…" : "Run") {
                 running = true
                 Task {
-                    output = await runEngine(prompt: prompt, image: nil, maxTokens: 0)
+                    output = await runEngine(prompt: prompt, image: nil)
                     running = false
                 }
             }
@@ -82,7 +82,7 @@ struct ContentView: View {
         }
     }
 
-    /// `--prompt TEXT [--prompt TEXT …] [--model-dir SUBDIR] [--image FILE] [--max-tokens N]`
+    /// `--prompt TEXT [--prompt TEXT …] [--model-dir SUBDIR] [--image FILE]`
     /// runs the prompts in order at launch with one engine, prints one report per line and exits
     /// (for `xcrun devicectl device process launch --console`).
     private func autorun() async {
@@ -97,8 +97,7 @@ struct ContentView: View {
             let report = await runEngine(
                 modelDir: modelDir,
                 prompt: text,
-                image: value("--image"),
-                maxTokens: value("--max-tokens").flatMap(UInt32.init) ?? 0
+                image: value("--image")
             )
             print(report)
             fflush(stdout)

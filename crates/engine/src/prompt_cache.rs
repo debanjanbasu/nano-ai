@@ -13,7 +13,7 @@
 //! The directory stays under a byte budget by deleting the least recently used files first
 //! (modification time, touched on use).
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, Read, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
@@ -161,7 +161,7 @@ fn write_file(dir: &Path, name: &str, header: &Header, buffers: &[SendBuffer]) -
         TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
     let written = (|| -> std::io::Result<u64> {
-        let mut out = File::create(&tmp)?;
+        let mut out = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
         out.write_all(&MAGIC)?;
         out.write_all(&(json.len() as u64).to_le_bytes())?;
         out.write_all(&json)?;
@@ -445,5 +445,52 @@ impl Drop for DiskCache {
         if let Some(writer) = self.writer.take() {
             let _ = writer.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn evict_prefers_oldest_unpinned_over_newer_pinned() {
+        let dir = std::env::temp_dir().join(format!(
+            "nano_prompt_cache_evict_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        for name in ["pinned", "unpinned"] {
+            fs::write(dir.join(name), b"x").unwrap();
+        }
+        let now = UNIX_EPOCH + Duration::from_secs(3600);
+        let mut entries = vec![
+            Entry {
+                name: "unpinned".into(),
+                tokens: vec![1],
+                pinned: false,
+                bytes: 100,
+                used: UNIX_EPOCH,
+            },
+            Entry {
+                name: "pinned".into(),
+                tokens: vec![2],
+                pinned: true,
+                bytes: 100,
+                used: now,
+            },
+        ];
+        evict(&mut entries, &dir, 100);
+        let (pinned_exists, unpinned_exists) =
+            (dir.join("pinned").exists(), dir.join("unpinned").exists());
+        let remaining: Vec<(&str, bool)> =
+            entries.iter().map(|e| (e.name.as_str(), e.pinned)).collect();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(pinned_exists);
+        assert!(!unpinned_exists);
+        assert_eq!(remaining, [("pinned", true)]);
     }
 }

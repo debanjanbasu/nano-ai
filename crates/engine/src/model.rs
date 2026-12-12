@@ -25,8 +25,8 @@ use nano_metal::nvme_kv::{
     QSA_SUBBLOCKS_PER_PAGE, QsaNvmeKvStore,
 };
 use nano_metal::ops::{
-    AttentionWorkspace, CONV_CHANNELS, GDN_DIM, GDN_HEADS, GDN_OUT_WIDTH, KV_HEADS, KvFormat,
-    MAX_CONTEXT_TOKENS_1M, MODEL_FFN, MODEL_WIDTH, NATIVE_CONTEXT_TOKENS, NanoOps, Rope,
+    AttentionWorkspace, CONV_CHANNELS, GDN_DIM, GDN_HEADS, GDN_OUT_WIDTH, HEAD_DIM, KV_HEADS,
+    KvFormat, MAX_CONTEXT_TOKENS_1M, MODEL_FFN, MODEL_WIDTH, NATIVE_CONTEXT_TOKENS, NanoOps, Rope,
 };
 use nano_metal::projection::{AnyMatrix, ProjectionKernels, SignedHadamard512};
 use nano_metal::sampling::{GreedyRowResult, SamplingKernels};
@@ -38,7 +38,7 @@ use crate::ane_ffn::{
     ANE_MAX_ROWS, ANE_MIN_ROWS, AneFfnOffload, AneState, VisionAneOffload, VisionAneState,
     check_rows_and_tolerance, relative_difference,
 };
-use crate::artifact::{MappedArtifact, MatrixHandle, PRGRN_MAGIC};
+use crate::artifact::{MappedArtifact, MatrixHandle, PRGRN_MAGIC, validate_tensor_shape};
 use crate::drafter::{detect_degenerate_cycle, lookup_ngram_draft_adaptive};
 use crate::lora::{LoraAdapter, LoraTarget};
 use crate::prompt_cache::DiskCache;
@@ -121,6 +121,10 @@ fn block_on_future<F: Future>(fut: F) -> F::Output {
 }
 
 /// Top token, its log-probability and `next`'s log-probability under one row of logits.
+/// Non-finite logits never win the fold (`l > tm` is false for NaN), so an all-NaN row
+/// yields `top = 0` with NaN log-probabilities: scoring is diagnostic and propagates NaN
+/// rather than erroring (its signature has no error channel per row); decode paths use
+/// the GPU greedy sentinel check instead.
 fn row_score(row: &[f32], next: Option<u32>) -> TokenScore {
     let (top, max) = row
         .iter()
@@ -134,6 +138,18 @@ fn row_score(row: &[f32], next: Option<u32>) -> TokenScore {
         top_logprob: max - log_sum,
         next_logprob: next.map(|n| row[n as usize] - log_sum),
     }
+}
+
+/// Greedy decode sentinel: the Metal greedy kernel yields `u32::MAX` when every
+/// logit in the row is non-finite; surface that as an error instead of emitting
+/// an out-of-vocab token.
+fn check_greedy_token(token_id: u32) -> crate::Result<u32> {
+    if token_id == u32::MAX {
+        return Err(Error::InvalidArgument(
+            "non-finite logits: greedy sampling produced no valid token".into(),
+        ));
+    }
+    Ok(token_id)
 }
 /// Output of `Yowie-2B` generation with timing and speculation telemetry.
 #[derive(Clone, Debug, Serialize)]
@@ -392,9 +408,70 @@ enum Mixer {
 impl LayerWeights {
     fn resolve(artifact: &MappedArtifact, layer: usize) -> crate::Result<Self> {
         let prefix = format!("model.language_model.layers.{layer}");
-        let m = |name: &str| artifact.matrix_handle(&format!("{prefix}.{name}"));
-        let f = |name: &str| Ok::<_, Error>(artifact.f32_slice(&format!("{prefix}.{name}"))?.1);
-        let mixer = if layer % FULL_INTERVAL == FULL_INTERVAL - 1 {
+        let full = |name: &str| format!("{prefix}.{name}");
+        // Shape-check every tensor resolve() dereferences against model geometry before
+        // any handle reaches GPU dispatch: a crafted descriptor must fail at load, not
+        // read/write out of bounds in kernels that trust descriptor rows/columns.
+        let attn = layer % FULL_INTERVAL == FULL_INTERVAL - 1;
+        let kv_dim = (KV_HEADS * HEAD_DIM) as usize;
+        let mut expected: Vec<(String, [usize; 2])> = vec![
+            (full("mlp.gate_proj.weight"), [FFN, WIDTH]),
+            (full("mlp.up_proj.weight"), [FFN, WIDTH]),
+            (full("mlp.down_proj.weight"), [WIDTH, FFN]),
+        ];
+        if attn {
+            expected.extend([
+                // Q projection rows are 4096 in the shipped artifact (2 * WIDTH).
+                (full("self_attn.q_proj.weight"), [2 * WIDTH, WIDTH]),
+                (full("self_attn.k_proj.weight"), [kv_dim, WIDTH]),
+                (full("self_attn.v_proj.weight"), [kv_dim, WIDTH]),
+                (full("self_attn.o_proj.weight"), [WIDTH, WIDTH]),
+            ]);
+        } else {
+            expected.extend([
+                (full("linear_attn.in_proj_qkv.weight"), [CONV_CHANNELS as usize, WIDTH]),
+                (full("linear_attn.in_proj_z.weight"), [GDN_OUT_WIDTH as usize, WIDTH]),
+                (full("linear_attn.in_proj_a.weight"), [GDN_HEADS as usize, WIDTH]),
+                (full("linear_attn.in_proj_b.weight"), [GDN_HEADS as usize, WIDTH]),
+                (full("linear_attn.out_proj.weight"), [WIDTH, GDN_OUT_WIDTH as usize]),
+            ]);
+        }
+        let expected_refs: Vec<(&str, [usize; 2])> =
+            expected.iter().map(|(n, s)| (n.as_str(), *s)).collect();
+        crate::artifact::validate_expected_shapes(&artifact.header, &expected_refs)?;
+        // F32 vectors: check element counts only (descriptor orientation [n, 1] vs
+        // [1, n] differs between the shipped artifact and synthetic fixtures).
+        let mut f32_expected: Vec<(String, usize)> = vec![
+            (full("input_layernorm.weight"), WIDTH),
+            (full("post_attention_layernorm.weight"), WIDTH),
+        ];
+        if attn {
+            f32_expected.extend([
+                (full("self_attn.q_norm.weight"), HEAD_DIM as usize),
+                (full("self_attn.k_norm.weight"), HEAD_DIM as usize),
+            ]);
+        } else {
+            f32_expected.extend([
+                (full("linear_attn.conv1d.weight"), CONV_CHANNELS as usize * 4),
+                (full("linear_attn.A_log"), GDN_HEADS as usize),
+                (full("linear_attn.dt_bias"), GDN_HEADS as usize),
+                (full("linear_attn.norm.weight"), GDN_DIM as usize),
+            ]);
+        }
+        for (name, elems) in &f32_expected {
+            let d = artifact.descriptor(name)?;
+            let actual = d.shape[0].checked_mul(d.shape[1]).ok_or_else(|| {
+                Error::InvalidFormat(format!("tensor {name} shape product overflows"))
+            })?;
+            if actual != *elems {
+                return Err(Error::InvalidFormat(format!(
+                    "tensor {name} has {actual} elements, expected {elems}"
+                )));
+            }
+        }
+        let m = |name: &str| artifact.matrix_handle(&full(name));
+        let f = |name: &str| Ok::<_, Error>(artifact.f32_slice(&full(name))?.1);
+        let mixer = if attn {
             Mixer::Attention {
                 q: m("self_attn.q_proj.weight")?,
                 k: m("self_attn.k_proj.weight")?,
@@ -647,10 +724,23 @@ impl NanoEngine {
         let layers = (0..LAYERS)
             .map(|layer| LayerWeights::resolve(&artifact, layer))
             .collect::<crate::Result<Vec<_>>>()?;
+        validate_tensor_shape(
+            "model.language_model.embed_tokens.weight",
+            artifact.descriptor("model.language_model.embed_tokens.weight")?,
+            [VOCAB, WIDTH],
+        )?;
         let embed = artifact.matrix_handle("model.language_model.embed_tokens.weight")?;
         // `Yowie-2B` ties `lm_head.weight` to `embed_tokens.weight`.
         let lm_head = artifact.matrix_handle("lm_head.weight").unwrap_or(embed);
-        let final_norm = artifact.f32_slice("model.language_model.norm.weight")?.1;
+        let final_norm = {
+            let (_, off, elems) = artifact.f32_slice("model.language_model.norm.weight")?;
+            if elems != WIDTH {
+                return Err(Error::InvalidFormat(format!(
+                    "tensor model.language_model.norm.weight has {elems} elements, expected {WIDTH}"
+                )));
+            }
+            off
+        };
         let lt2 = Lt2Weights::try_resolve(&artifact);
         let mtp = MtpWeights::try_resolve(&artifact);
         let loop_depth = if lt2.is_some() { 3 } else { 1 };
@@ -893,13 +983,6 @@ impl NanoEngine {
         self.mtp.is_some()
     }
 
-    /// Latest `LT2` middle-block halting probability (`sigmoid(halt_head(rms(h)))`) if LT2 is present.
-    #[must_use]
-    #[expect(unsafe_code)]
-    pub fn last_halt_prob(&self) -> Option<f32> {
-        let buf = self.lt2_halt_out.as_ref()?;
-        Some(unsafe { buf.as_slice::<f32>()[0] })
-    }
 
     #[must_use]
     pub const fn has_vision(&self) -> bool {
@@ -1014,42 +1097,7 @@ impl NanoEngine {
         }
     }
 
-    pub fn clear_prefix_cache(&mut self) {
-        self.prefix_cache.clear();
-        self.active_tokens.clear();
-    }
 
-    #[must_use]
-    pub fn cached_prefix_tokens(&self, prompt_ids: &[u32]) -> usize {
-        if prompt_ids.len() <= 1 || self.loop_depth > 1 || self.nvme_kv.has_spilled() {
-            return 0;
-        }
-        let max_reusable = prompt_ids.len() - 1;
-        let resident_lcp = if self.position > 0
-            && self.rope_delta == 0
-            && !self.nvme_kv.has_spilled()
-            && self.active_tokens.len() == self.position
-            && prompt_ids.starts_with(&self.active_tokens)
-        {
-            self.position.min(max_reusable)
-        } else {
-            0
-        };
-        let ckpt_lcp = self
-            .prefix_cache
-            .iter()
-            .filter(|ckpt| {
-                ckpt.tokens.len() <= max_reusable && prompt_ids.starts_with(&ckpt.tokens)
-            })
-            .map(|ckpt| ckpt.tokens.len())
-            .max()
-            .unwrap_or(0);
-        let disk_lcp = self
-            .disk_cache
-            .as_ref()
-            .map_or(0, |disk| disk.longest(prompt_ids, max_reusable));
-        resident_lcp.max(ckpt_lcp).max(disk_lcp)
-    }
 
     fn save_prefix_checkpoint(
         &mut self,
@@ -1299,7 +1347,9 @@ impl NanoEngine {
             .iter()
             .enumerate()
             .filter(|(_, ckpt)| {
-                ckpt.tokens.len() <= max_reusable && prompt_ids.starts_with(&ckpt.tokens)
+                ckpt.tokens.len() <= max_reusable
+                    && ckpt.tokens.len() <= self.profile.hot_kv_capacity
+                    && prompt_ids.starts_with(&ckpt.tokens)
             })
             .max_by_key(|(_, ckpt)| ckpt.tokens.len())
             .map(|(idx, _)| idx);
@@ -1316,6 +1366,7 @@ impl NanoEngine {
                 best_ckpt_len.max(if resident_usable { resident_lcp } else { 0 }),
                 |len| self.checkpoint_section_lens(len),
             )
+            && loaded.header.tokens.len() <= self.profile.hot_kv_capacity
             && self.make_room_for_checkpoint(self.checkpoint_bytes(loaded.header.tokens.len()))
         {
             let mut buffers = loaded.buffers.into_iter();
@@ -1655,9 +1706,42 @@ impl NanoEngine {
     /// Format a single-turn user prompt with a custom `system_prompt`.
     #[must_use]
     pub fn format_chat_prompt_with_system(system_prompt: &str, prompt: &str) -> String {
-        format!(
-            "<|im_start|>system\n{system_prompt}<|im_end|>\n<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n"
+        Self::format_chat_messages(
+            &[(String::from("user"), String::from(prompt))],
+            Some(system_prompt),
         )
+    }
+
+    /// Format `messages` (`(role, content)` pairs) using `Yowie-2B`'s chat template,
+    /// always leaving `<think>` open for the assistant. `system` overrides the default
+    /// system prompt; a `system`-role entry replaces it (and is emitted in order), and
+    /// the effective system block is emitted before the first non-system message (or at
+    /// the end when there is none).
+    #[must_use]
+    pub fn format_chat_messages(messages: &[(String, String)], system: Option<&str>) -> String {
+        let mut system_prompt = system.unwrap_or(Self::DEFAULT_SYSTEM_PROMPT).to_owned();
+        let mut saw_system = false;
+        let mut formatted = String::new();
+        for (role, content) in messages {
+            use std::fmt::Write as _;
+            if role == "system" {
+                system_prompt.clone_from(content);
+                saw_system = true;
+                let _ = write!(formatted, "<|im_start|>system\n{content}<|im_end|>\n");
+            } else {
+                if !saw_system {
+                    saw_system = true;
+                    let _ = write!(formatted, "<|im_start|>system\n{system_prompt}<|im_end|>\n");
+                }
+                let _ = write!(formatted, "<|im_start|>{role}\n{content}<|im_end|>\n");
+            }
+        }
+        if !saw_system {
+            use std::fmt::Write as _;
+            let _ = write!(formatted, "<|im_start|>system\n{system_prompt}<|im_end|>\n");
+        }
+        formatted.push_str("<|im_start|>assistant\n<think>\n");
+        formatted
     }
 
     /// Pre-prefill and pin a shared `prefix_text` (e.g. a system prompt + shared context) in `PrefixCache`
@@ -2326,25 +2410,6 @@ impl NanoEngine {
         }
     }
 
-    /// When `speculative_verify` is true, recurrent layers write to `rollback_state`/`rollback_history`
-    /// leaving `state`/`history` at the pre-verify boundary for zero-copy rollback on rejection.
-    /// `compute_logits_rows`: how many trailing rows of the block to project through `lm_head` (1 for prefill/decode, `tokens` for verify).
-    pub fn forward_embeddings(
-        &mut self,
-        tokens: usize,
-        rope: Rope<'_>,
-        speculative_verify: bool,
-        compute_logits_rows: usize,
-    ) -> crate::Result<()> {
-        self.forward_step(
-            None,
-            tokens,
-            rope,
-            speculative_verify,
-            compute_logits_rows,
-            0,
-        )
-    }
 
     fn forward_step(
         &mut self,
@@ -3818,10 +3883,9 @@ impl NanoEngine {
     pub fn generate_ids(
         &mut self,
         prompt_ids: &[u32],
-        max_new_tokens: usize,
         params: SamplingParams,
     ) -> crate::Result<GenerationReport> {
-        self.generate_ids_streaming(prompt_ids, max_new_tokens, params, |_| {})
+        self.generate_ids_streaming(prompt_ids, params, |_| {})
     }
     /// Read sampled row `row` of the batch: greedy rows when `greedy_rows` is `Some` (its `row`
     /// entry), else the row's top-k candidates through `sampler`. Returns the pick and the step's
@@ -3862,7 +3926,7 @@ impl NanoEngine {
     }
 
     /// Push the dynamic think-end boost only as a late safety net after `think_floor` tokens when
-    /// a genuine verbatim cycle or finite budget reserve is reached inside `<think>`. Line-break
+    /// a genuine verbatim cycle is reached inside `<think>`. Line-break
     /// tokens triple the boost.
     fn push_think_end_boost(
         &mut self,
@@ -4054,18 +4118,16 @@ impl NanoEngine {
     pub fn generate_ids_streaming(
         &mut self,
         prompt_ids: &[u32],
-        max_new_tokens: usize,
         params: SamplingParams,
         on_piece: impl FnMut(&str),
     ) -> crate::Result<GenerationReport> {
         let mut on_piece = Some(on_piece);
         block_on_future(self.generate_ids_streaming_async_stoppable(
             prompt_ids,
-            max_new_tokens,
             params,
             |piece| {
                 if let Some(f) = &mut on_piece {
-                    f(piece)
+                    f(piece);
                 }
             },
             || false,
@@ -4079,17 +4141,15 @@ impl NanoEngine {
         &mut self,
         image_bytes: &[u8],
         prompt: &str,
-        max_new_tokens: usize,
         params: SamplingParams,
     ) -> crate::Result<GenerationReport> {
-        self.generate_multimodal_streaming(image_bytes, prompt, max_new_tokens, params, |_| {})
+        self.generate_multimodal_streaming(image_bytes, prompt, params, |_| {})
     }
 
     pub fn generate_multimodal_streaming(
         &mut self,
         image_bytes: &[u8],
         prompt: &str,
-        max_new_tokens: usize,
         params: SamplingParams,
         on_piece: impl FnMut(&str),
     ) -> crate::Result<GenerationReport> {
@@ -4097,11 +4157,10 @@ impl NanoEngine {
         let report = block_on_future(self.generate_multimodal_streaming_async_stoppable(
             image_bytes,
             prompt,
-            max_new_tokens,
             params,
             |piece| {
                 if let Some(f) = &mut on_piece {
-                    f(piece)
+                    f(piece);
                 }
             },
             || false,
@@ -4124,13 +4183,16 @@ impl NanoEngine {
             // Preformatted conversation (e.g. from the HTTP server): encode up to and including
             // the final user marker, splice in the vision blocks, then encode the tail.
             let head_end = marker_pos + USER_MARKER.len();
-            let mut ids = self.encode_text(&prompt[..head_end])?;
+            let (head, tail) = prompt.split_at_checked(head_end).ok_or_else(|| {
+                Error::InvalidArgument("user marker boundary is not a char boundary".into())
+            })?;
+            let mut ids = self.encode_text(head)?;
             for img in images {
                 ids.push(VISION_START_ID);
                 ids.extend(std::iter::repeat_n(IMAGE_TOKEN_ID, img.token_count));
                 ids.push(VISION_END_ID);
             }
-            ids.extend(self.encode_text(&prompt[head_end..])?);
+            ids.extend(self.encode_text(tail)?);
             ids
         } else {
             let mut ids = self.encode_text(&format!(
@@ -4189,10 +4251,6 @@ impl NanoEngine {
         if images.is_empty() {
             return Ok(Vec::new());
         }
-        let mut prepped = Vec::with_capacity(images.len());
-        for raw in images {
-            prepped.push(PreparedImage::from_bytes(raw, 1280)?);
-        }
         self.ensure_vision_tower()?;
         if self.vision_ane.is_none() {
             self.vision_ane = Some(VisionAneState::start());
@@ -4214,7 +4272,7 @@ impl NanoEngine {
                 });
             }
         }
-        let mut encoded = Vec::with_capacity(prepped.len());
+        let mut encoded = Vec::with_capacity(images.len());
         {
             let vis = self
                 .vision
@@ -4228,16 +4286,20 @@ impl NanoEngine {
                 }
                 _ => None,
             };
-            if self.vision_ane_decision.is_none()
-                && let Some(off) = offload
-            {
-                let calib_tokens = (prepped[0].num_patches() as u32).clamp(64, 1024);
-                let res = vis.calibrate_ane(&self.ctx, off, calib_tokens)?;
-                self.vision_ane_decision = Some(res);
-            }
-            let active_ane = offload.filter(|_| matches!(self.vision_ane_decision, Some(Ok(_))));
-            for img in &prepped {
-                encoded.push(vis.encode_with_ane(&self.ctx, img, active_ane)?);
+            let mut calibrated = self.vision_ane_decision.is_some();
+            for raw in images {
+                // Prepare one image at a time so decoded patch vectors never accumulate
+                // for all images before encoding starts.
+                let img = PreparedImage::from_bytes(raw, 1280)?;
+                if !calibrated && let Some(off) = offload {
+                    let calib_tokens = (img.num_patches() as u32).clamp(64, 1024);
+                    self.vision_ane_decision =
+                        Some(vis.calibrate_ane(&self.ctx, off, calib_tokens)?);
+                    calibrated = true;
+                }
+                let active_ane =
+                    offload.filter(|_| matches!(self.vision_ane_decision, Some(Ok(_))));
+                encoded.push(vis.encode_with_ane(&self.ctx, &img, active_ane)?);
             }
         }
         self.vision = None;
@@ -4249,13 +4311,11 @@ impl NanoEngine {
     pub async fn generate_ids_streaming_async(
         &mut self,
         prompt_ids: &[u32],
-        max_new_tokens: usize,
         params: SamplingParams,
         on_piece: impl FnMut(&str),
     ) -> crate::Result<GenerationReport> {
         self.generate_ids_streaming_async_stoppable(
             prompt_ids,
-            max_new_tokens,
             params,
             on_piece,
             || false,
@@ -4266,7 +4326,6 @@ impl NanoEngine {
     async fn generate_ids_streaming_async_stoppable(
         &mut self,
         prompt_ids: &[u32],
-        max_new_tokens: usize,
         params: SamplingParams,
         mut on_piece: impl FnMut(&str),
         mut should_stop: impl FnMut() -> bool,
@@ -4284,15 +4343,42 @@ impl NanoEngine {
         // Restore longest matching prefix checkpoint (or zero-copy resident continuation), then
         // prefill remaining tokens in chunks with automatic milestone checkpointing.
         let mut reused = self.restore_or_advance_prefix(prompt_ids)?;
-        let expected_ctx = prompt_ids.len().saturating_add(max_new_tokens);
-        if expected_ctx > NATIVE_CONTEXT_TOKENS as usize {
+        // YaRN factor derives only from the actual prompt length (never a planned
+        // generation budget): set it before the first prefill read so every chunk
+        // sees one consistent factor; `ensure_kv_capacity` only ever raises it.
+        if prompt_ids.len() > NATIVE_CONTEXT_TOKENS as usize {
             self.yarn_factor =
-                ((expected_ctx as f32) / (NATIVE_CONTEXT_TOKENS as f32)).clamp(1.0, 4.0);
+                ((prompt_ids.len() as f32) / (NATIVE_CONTEXT_TOKENS as f32)).clamp(1.0, 4.0);
         }
         let milestones = self.prefill_milestones(prompt_ids);
         let mut start = reused;
         let mut last_chunk_start = start;
         while start < prompt_ids.len() {
+            if should_stop() {
+                self.active_tokens = prompt_ids[..self.position.min(prompt_ids.len())].to_vec();
+                let generated: Vec<u32> = Vec::new();
+                let (reasoning_text, text) = self.split_reasoning_and_text(&generated)?;
+                let prefill_ms = t_prefill_start.elapsed().as_secs_f64() * 1000.0;
+                return Ok(GenerationReport {
+                    text,
+                    reasoning_text,
+                    prompt_tokens: prompt_ids.len(),
+                    cached_prefix_tokens: reused,
+                    generated_tokens: 0,
+                    token_ids: generated,
+                    prefill_ms,
+                    decode_ms: 0.0,
+                    prefill_tok_per_s: (prompt_ids.len() as f64) / (prefill_ms / 1000.0).max(1e-6),
+                    decode_tok_per_s: 0.0,
+                    speculative_rounds: 0,
+                    drafted_tokens: 0,
+                    accepted_tokens: 0,
+                    ngram_accepted_tokens: 0,
+                    decode_encode_ms: 0.0,
+                    decode_cpu_ms: 0.0,
+                    decode_dispatches: 0,
+                });
+            }
             last_chunk_start = start;
             let mut end = (start + self.profile.prefill_rows).min(prompt_ids.len());
             let mut hit_milestone = None;
@@ -4386,7 +4472,6 @@ impl NanoEngine {
             prompt_ids,
             reused,
             t_prefill_start.elapsed().as_secs_f64() * 1000.0,
-            max_new_tokens,
             Some(last_chunk_start),
             &mut sampler,
             &mut on_piece,
@@ -4400,13 +4485,12 @@ impl NanoEngine {
         prompt_ids: &[u32],
         cached_prefix_tokens: usize,
         prefill_ms: f64,
-        max_new_tokens: usize,
         mtp_final_chunk_start: Option<usize>,
         sampler: &mut Sampler,
         on_piece: &mut impl FnMut(&str),
         mut should_stop: impl FnMut() -> bool,
     ) -> crate::Result<GenerationReport> {
-        let max_new_tokens = max_new_tokens.min(MAX_CONTEXT_TOKENS.saturating_sub(self.position));
+        let max_new_tokens = MAX_CONTEXT_TOKENS.saturating_sub(self.position);
         if max_new_tokens == 0 {
             self.active_tokens = prompt_ids[..self.position.min(prompt_ids.len())].to_vec();
             let generated: Vec<u32> = Vec::new();
@@ -4477,7 +4561,7 @@ impl NanoEngine {
             };
             fut.await?;
             if first_top_k == 1 {
-                let token_id = self.sampling.read_greedy_row0().best_id;
+                let token_id = check_greedy_token(self.sampling.read_greedy_row0().best_id)?;
                 crate::sampler::SamplingResult {
                     token_id,
                     is_eos: sampler.is_eos(token_id),
@@ -4486,7 +4570,7 @@ impl NanoEngine {
                 sampler.select_from_candidates(self.sampling.read_topk_row(0, first_top_k))
             }
         } else if first_top_k == 1 {
-            let token_id = self.sampling.read_greedy_row0().best_id;
+            let token_id = check_greedy_token(self.sampling.read_greedy_row0().best_id)?;
             crate::sampler::SamplingResult {
                 token_id,
                 is_eos: sampler.is_eos(token_id),
@@ -4545,18 +4629,11 @@ impl NanoEngine {
             self.presence_penalty = 0.0;
             self.recent_token_counts.clear();
         }
-        // Always run maximum uninterrupted `<think>` reasoning (up to `max_new_tokens`, 32,768 by
-        // default). Intervene with a graceful boundary-aligned `</think>` close only when either:
-        //   1. `dry_scratch_has_loop()` confirms `LOOP_CONFIRM_HITS` verbatim n-gram repeats
-        //      (`>= 8` tokens) past `LOOP_THINK_FLOOR` (breaking thinking spirals without truncating
-        //      genuine deep reasoning), or
-        //   2. A finite `max_new_tokens >= 512` budget enters its final `answer_reserve` tokens.
-        let budget_close_at = if max_new_tokens >= 512 {
-            let answer_reserve = (max_new_tokens / 6).clamp(256, 512);
-            max_new_tokens.saturating_sub(answer_reserve)
-        } else {
-            usize::MAX
-        };
+        // Always run maximum uninterrupted `<think>` reasoning until EOS/stop/context-full.
+        // Intervene with a graceful boundary-aligned `</think>` close only when
+        // `dry_scratch_has_loop()` confirms `LOOP_CONFIRM_HITS` verbatim n-gram repeats
+        // (`>= 8` tokens) past `LOOP_THINK_FLOOR` (breaking thinking spirals without truncating
+        // genuine deep reasoning).
         let mut loop_hits = 0_usize;
         let mut loop_triggered_at: Option<usize> = None;
         let mut mtp_synced = false;
@@ -4618,6 +4695,9 @@ impl NanoEngine {
                 mtp_synced = true;
                 if round_rows > 0 {
                     let (d_toks, d_dists) = self.read_mtp_round(sampler, top_k, round_rows);
+                    for &t in &d_toks {
+                        check_greedy_token(t)?;
+                    }
                     pending_drafts = Some(PendingDrafts {
                         tokens: d_toks,
                         dists: d_dists,
@@ -4696,9 +4776,7 @@ impl NanoEngine {
                                 loop_triggered_at = Some(generated.len());
                             }
                         }
-                        let close_floor = loop_triggered_at.or_else(|| {
-                            (generated.len() >= budget_close_at).then_some(budget_close_at)
-                        });
+                        let close_floor = loop_triggered_at;
                         if let Some(floor) = close_floor {
                             for (r, &prev_tok) in block.iter().enumerate() {
                                 self.push_think_end_boost(
@@ -4725,7 +4803,7 @@ impl NanoEngine {
                 let mut hit_eos = false;
                 for i in 0..draft_count {
                     let (ok, target_pick) = if let Some(rows) = greedy_rows.as_deref() {
-                        let best = rows[i].best_id;
+                        let best = check_greedy_token(rows[i].best_id)?;
                         (best == drafts[i], best)
                     } else {
                         let q_dist = draft_dists.get(i).map_or(&[][..], Vec::as_slice);
@@ -4773,6 +4851,7 @@ impl NanoEngine {
                 if !hit_eos && accepted == draft_count && generated.len() < max_new_tokens {
                     let (bonus, _bonus_ent) =
                         self.sample_row(sampler, draft_count, greedy_rows.as_deref());
+                    let bonus = check_greedy_token(bonus)?;
                     generated.push(bonus);
                     history.push(bonus);
                     self.record_recent_token(bonus, 1);
@@ -4973,6 +5052,9 @@ impl NanoEngine {
                     if use_mtp_next {
                         if let Some(n) = mtp_round {
                             let (d_toks, d_dists) = self.read_mtp_round(sampler, top_k, n);
+                            for &t in &d_toks {
+                                check_greedy_token(t)?;
+                            }
                             pending_drafts = Some(PendingDrafts {
                                 tokens: d_toks,
                                 dists: d_dists,
@@ -5042,7 +5124,7 @@ impl NanoEngine {
                     batch.commit_and_await().await?;
                 }
                 // Keep position consistent with the tokens committed to `generated` even when
-                // ending here on EOS/should_stop or max_new_tokens.
+                // ending here on EOS/should_stop or context-full.
                 self.position += kept_len;
                 break;
             }
@@ -5056,8 +5138,7 @@ impl NanoEngine {
                         loop_triggered_at = Some(generated.len());
                     }
                 }
-                let close_floor = loop_triggered_at
-                    .or_else(|| (generated.len() >= budget_close_at).then_some(budget_close_at));
+                let close_floor = loop_triggered_at;
                 if let Some(floor) = close_floor {
                     self.push_think_end_boost(0, anchor, generated.len(), floor);
                 }
@@ -5073,10 +5154,11 @@ impl NanoEngine {
             .await?;
             self.position += 1;
             let next_id = if top_k == 1 {
-                self.sampling.read_greedy_row0().best_id
+                check_greedy_token(self.sampling.read_greedy_row0().best_id)?
             } else {
                 self.sample_row(sampler, 0, None).0
             };
+            let next_id = check_greedy_token(next_id)?;
             let next_is_eos = sampler.is_eos(next_id);
             generated.push(next_id);
             history.push(next_id);
@@ -5132,14 +5214,12 @@ impl NanoEngine {
         &mut self,
         image_bytes: &[u8],
         prompt: &str,
-        max_new_tokens: usize,
         params: SamplingParams,
         on_piece: impl FnMut(&str),
     ) -> crate::Result<GenerationReport> {
         self.generate_multimodal_streaming_async_stoppable(
             image_bytes,
             prompt,
-            max_new_tokens,
             params,
             on_piece,
             || false,
@@ -5152,7 +5232,6 @@ impl NanoEngine {
         &mut self,
         image_bytes: &[u8],
         prompt: &str,
-        max_new_tokens: usize,
         params: SamplingParams,
         mut on_piece: impl FnMut(&str),
         mut should_stop: impl FnMut() -> bool,
@@ -5183,6 +5262,33 @@ impl NanoEngine {
         let mut start = 0;
         let mut sampler = Sampler::new(params);
         while start < prompt_ids.len() {
+            if should_stop() {
+                self.active_tokens.clear();
+                self.rope_delta = 0;
+                self.position = 0;
+                let generated: Vec<u32> = Vec::new();
+                let (reasoning_text, text) = self.split_reasoning_and_text(&generated)?;
+                let prefill_ms = t_prefill_start.elapsed().as_secs_f64() * 1000.0;
+                return Ok(GenerationReport {
+                    text,
+                    reasoning_text,
+                    prompt_tokens: prompt_ids.len(),
+                    cached_prefix_tokens: 0,
+                    generated_tokens: 0,
+                    token_ids: generated,
+                    prefill_ms,
+                    decode_ms: 0.0,
+                    prefill_tok_per_s: (prompt_ids.len() as f64) / (prefill_ms / 1000.0).max(1e-6),
+                    decode_tok_per_s: 0.0,
+                    speculative_rounds: 0,
+                    drafted_tokens: 0,
+                    accepted_tokens: 0,
+                    ngram_accepted_tokens: 0,
+                    decode_encode_ms: 0.0,
+                    decode_cpu_ms: 0.0,
+                    decode_dispatches: 0,
+                });
+            }
             let end = (start + self.profile.prefill_rows).min(prompt_ids.len());
             let chunk = &prompt_ids[start..end];
             let is_last = end == prompt_ids.len();
@@ -5219,7 +5325,6 @@ impl NanoEngine {
                 &prompt_ids,
                 0,
                 t_prefill_start.elapsed().as_secs_f64() * 1000.0,
-                max_new_tokens,
                 None,
                 &mut sampler,
                 &mut on_piece,
@@ -5520,12 +5625,6 @@ impl NanoEngine {
         result
     }
 
-    #[must_use]
-    #[expect(unsafe_code)]
-    pub fn last_logits(&self) -> Vec<f32> {
-        let slice = unsafe { self.logits.as_slice::<f32>() };
-        slice[..VOCAB].to_vec()
-    }
 }
 
 /// A raw prompt to score: text the engine tokenizes, or token ids a client already produced.

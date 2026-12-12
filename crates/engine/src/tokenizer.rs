@@ -18,6 +18,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
 use std::fs::File;
+use std::io::Write as _;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::LazyLock;
@@ -64,27 +65,40 @@ impl Tokenizer {
     pub fn load(dir: &Path) -> crate::Result<Option<Self>> {
         let bin = dir.join("tokenizer.bin");
         let json = dir.join("tokenizer.json");
+        let build_from_json = |bin: &Path, json: &Path| -> crate::Result<Self> {
+            let bytes = build_binary(json)?;
+            let compressed =
+                zstd::stream::encode_all(bytes.as_slice(), 19).unwrap_or_else(|_| bytes.clone());
+            let _ = write_atomic(bin, &compressed);
+            let mut map = MmapMut::map_anon(bytes.len())?;
+            map.copy_from_slice(&bytes);
+            Self::from_map(map.make_read_only()?)
+        };
         if !bin.is_file() {
             if !json.is_file() {
                 return Ok(None);
             }
-            let bytes = build_binary(&json)?;
-            let compressed = zstd::stream::encode_all(bytes.as_slice(), 19).unwrap_or_else(|_| bytes.clone());
-            let _ = write_atomic(&bin, &compressed);
-            let mut map = MmapMut::map_anon(bytes.len())?;
-            map.copy_from_slice(&bytes);
-            return Self::from_map(map.make_read_only()?).map(Some);
+            return build_from_json(&bin, &json).map(Some);
         }
-        #[expect(unsafe_code)]
-        // SAFETY: read-only mapping of a file this process does not modify.
-        let map = unsafe { Mmap::map(&File::open(&bin)?)? };
-        if map.get(..4) == Some(b"\x28\xb5\x2f\xfd") {
-            let decoded = crate::artifact::zstd_decompress_with_dict(&map, &[], 32 << 20)?;
-            let mut anon = MmapMut::map_anon(decoded.len())?;
-            anon.copy_from_slice(&decoded);
-            return Self::from_map(anon.make_read_only()?).map(Some);
+        let loaded = (|| -> crate::Result<Self> {
+            #[expect(unsafe_code)]
+            // SAFETY: read-only mapping of a file this process does not modify.
+            let map = unsafe { Mmap::map(&File::open(&bin)?)? };
+            if map.get(..4) == Some(b"\x28\xb5\x2f\xfd") {
+                let decoded = crate::artifact::zstd_decompress_with_dict(&map, &[], 32 << 20)?;
+                let mut anon = MmapMut::map_anon(decoded.len())?;
+                anon.copy_from_slice(&decoded);
+                return Self::from_map(anon.make_read_only()?);
+            }
+            Self::from_map(map)
+        })();
+        match loaded {
+            Ok(tok) => Ok(Some(tok)),
+            // A truncated/corrupt `tokenizer.bin` must not poison the directory forever:
+            // rebuild it from `tokenizer.json` when one is available.
+            Err(e) if json.is_file() => build_from_json(&bin, &json).map(Some).map_err(|_| e),
+            Err(e) => Err(e),
         }
-        Self::from_map(map).map(Some)
     }
 
     /// Compile a Hugging Face `tokenizer.json` directly into raw `MCTOK` bytes (for embedding
@@ -116,11 +130,26 @@ impl Tokenizer {
         let [tokens, merges, added, blob_len] =
             [words[2], words[3], words[4], words[5]].map(|w| w as usize);
         let offsets_at = (HEADER_WORDS + 256) * 4;
-        let blob_at = offsets_at + (tokens + 1) * 4;
-        let keys_at = blob_at + blob_len;
-        let values_at = keys_at + merges * 8;
-        let added_at = values_at + merges * 8;
-        if blob_len % 4 != 0 || map.len() != added_at + added * 4 {
+        let blob_at = offsets_at
+            .checked_add(
+                tokens
+                    .checked_add(1)
+                    .ok_or_else(bad)?
+                    .checked_mul(4)
+                    .ok_or_else(bad)?,
+            )
+            .ok_or_else(bad)?;
+        let keys_at = blob_at.checked_add(blob_len).ok_or_else(bad)?;
+        let values_at = keys_at
+            .checked_add(merges.checked_mul(8).ok_or_else(bad)?)
+            .ok_or_else(bad)?;
+        let added_at = values_at
+            .checked_add(merges.checked_mul(8).ok_or_else(bad)?)
+            .ok_or_else(bad)?;
+        let expected_len = added_at
+            .checked_add(added.checked_mul(4).ok_or_else(bad)?)
+            .ok_or_else(bad)?;
+        if tokens == 0 || blob_len % 4 != 0 || map.len() != expected_len {
             return Err(bad());
         }
         let tok = Self {
@@ -138,6 +167,21 @@ impl Tokenizer {
         };
         let offsets = tok.words(tok.offsets_at, tokens + 1);
         if offsets.windows(2).any(|w| w[0] > w[1]) || offsets[tokens] as usize > blob_len {
+            return Err(bad());
+        }
+        // Every id stored in the file must be inside the vocabulary, and merge keys
+        // must be strictly sorted (the BPE lookup binary-searches them).
+        if tok.words(HEADER_WORDS * 4, 256).iter().any(|&id| id as usize >= tokens)
+            || tok.words(tok.added_at, added).iter().any(|&id| id as usize >= tokens)
+        {
+            return Err(bad());
+        }
+        let keys = tok.pairs(tok.keys_at);
+        let values = tok.pairs(tok.values_at);
+        if keys.windows(2).any(|w| w[0] >= w[1])
+            || keys.iter().any(|k| k[0] as usize >= tokens || k[1] as usize >= tokens)
+            || values.iter().any(|v| v[1] as usize >= tokens)
+        {
             return Err(bad());
         }
         let mut tok = tok;
@@ -437,11 +481,42 @@ fn piece_end(chars: &[(usize, char)], i: usize) -> usize {
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path).inspect_err(|_| {
+    static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let (mut out, tmp) = loop {
+        let tmp = path.with_extension(format!(
+            "tmp.{}.{}",
+            std::process::id(),
+            TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(file) => break (file, tmp),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    };
+    let written = (|| -> std::io::Result<()> {
+        out.write_all(bytes)?;
+        out.sync_all()
+    })();
+    drop(out);
+    if let Err(e) = written {
         let _ = std::fs::remove_file(&tmp);
-    })
+        return Err(e);
+    }
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => {
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+                && let Ok(dir) = File::open(parent)
+            {
+                let _ = dir.sync_all();
+            }
+            Ok(())
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
 }
 
 /// GPT-2 byte-to-character map of byte-level BPE vocabularies.
@@ -461,6 +536,7 @@ fn byte_chars() -> [char; 256] {
 
 /// Build `MCTOK\0\0\x03` bytes from a `Yowie-2B` Hugging Face `tokenizer.json`.
 pub fn build_binary(json_path: &Path) -> crate::Result<Vec<u8>> {
+    const MAX_TOKEN_ID: usize = 1 << 20;
     let bad = |what: &str| {
         Error::Tokenizer(format!(
             "{}: unsupported tokenizer ({what})",
@@ -500,14 +576,19 @@ pub fn build_binary(json_path: &Path) -> crate::Result<Vec<u8>> {
     let chars = byte_chars();
     let char_byte = |c: char| chars.iter().position(|&m| m == c).map(|b| b as u8);
     let mut strings: Vec<Option<String>> = Vec::new();
-    let mut put = |id: usize, s: &str| {
+    // Reject absurd ids up front instead of allocating `strings` up to a hostile id.
+    let mut put = |id: usize, s: &str| -> crate::Result<()> {
+        if id > MAX_TOKEN_ID {
+            return Err(bad("token id out of range"));
+        }
         if strings.len() <= id {
             strings.resize(id + 1, None);
         }
         strings[id] = Some(s.to_owned());
+        Ok(())
     };
     for (token, id) in vocab {
-        put(id.as_u64().ok_or_else(|| bad("vocab id"))? as usize, token);
+        put(id.as_u64().ok_or_else(|| bad("vocab id"))? as usize, token)?;
     }
     let mut added_ids = Vec::new();
     for token in added {
@@ -517,7 +598,7 @@ pub fn build_binary(json_path: &Path) -> crate::Result<Vec<u8>> {
             token["content"]
                 .as_str()
                 .ok_or_else(|| bad("added content"))?,
-        );
+        )?;
         added_ids.push(id as u32);
     }
     let ids: std::collections::HashMap<&str, u32> = strings
@@ -555,7 +636,7 @@ pub fn build_binary(json_path: &Path) -> crate::Result<Vec<u8>> {
             Some(bytes) => blob.extend_from_slice(&bytes),
             None => blob.extend_from_slice(s.as_bytes()),
         }
-        offsets.push(blob.len() as u32);
+        offsets.push(u32::try_from(blob.len()).map_err(|_| bad("tokenizer blob too large"))?);
     }
     blob.resize(blob.len().next_multiple_of(4), 0);
     let unk_id = v["model"]["unk_token"]
@@ -563,6 +644,12 @@ pub fn build_binary(json_path: &Path) -> crate::Result<Vec<u8>> {
         .and_then(|u| ids.get(u).copied())
         .unwrap_or(0);
     let mut out = magic.to_vec();
+    if [strings.len(), merges.len(), added_ids.len(), blob.len()]
+        .iter()
+        .any(|&n| u32::try_from(n).is_err())
+    {
+        return Err(bad("tokenizer too large"));
+    }
     for w in [strings.len(), merges.len(), added_ids.len(), blob.len()] {
         out.extend_from_slice(&(w as u32).to_le_bytes());
     }
@@ -581,4 +668,76 @@ pub fn build_binary(json_path: &Path) -> crate::Result<Vec<u8>> {
     words(&mut out, &mut merges.iter().flat_map(|m| m.1));
     words(&mut out, &mut added_ids.into_iter());
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Tiny 4-token vocabulary: `0:"a"`, `1:"b"`, `2:"ab"`, `3:"c"`.
+    fn tiny_bytes(byte_ids: &[u32; 256], keys: &[[u32; 2]], values: &[[u32; 2]], added: &[u32]) -> Vec<u8> {
+        let mut blob = b"ababc".to_vec();
+        blob.resize(blob.len().next_multiple_of(4), 0);
+        let mut out = MAGIC_MCTOK.to_vec();
+        for w in [4_u32, keys.len() as u32, added.len() as u32, blob.len() as u32] {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        for &w in byte_ids {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        for off in [0_u32, 1, 2, 4, 5] {
+            out.extend_from_slice(&off.to_le_bytes());
+        }
+        out.extend_from_slice(&blob);
+        for pair in keys.iter().chain(values.iter()) {
+            for w in pair {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
+        }
+        for id in added {
+            out.extend_from_slice(&id.to_le_bytes());
+        }
+        out
+    }
+
+    fn valid_byte_ids() -> [u32; 256] {
+        let mut ids = [0_u32; 256];
+        ids[b'a' as usize] = 0;
+        ids[b'b' as usize] = 1;
+        ids[b'c' as usize] = 3;
+        ids
+    }
+
+    #[test]
+    fn valid_tiny_tokenizer_roundtrips() {
+        let bytes = tiny_bytes(&valid_byte_ids(), &[[0, 1]], &[[0, 2]], &[]);
+        let tok = Tokenizer::from_bytes(&bytes).expect("valid tiny tokenizer");
+        assert_eq!(tok.encode("ab"), vec![2]);
+        assert_eq!(tok.encode("abc"), vec![2, 3]);
+        assert_eq!(tok.decode(&[2]), "ab");
+    }
+
+    #[test]
+    fn rejects_out_of_bounds_ids_and_values() {
+        // Merge value (merged id) outside the vocabulary.
+        let bytes = tiny_bytes(&valid_byte_ids(), &[[0, 1]], &[[0, 99]], &[]);
+        assert!(Tokenizer::from_bytes(&bytes).is_err());
+        // Merge key component outside the vocabulary.
+        let bytes = tiny_bytes(&valid_byte_ids(), &[[0, 99]], &[[0, 2]], &[]);
+        assert!(Tokenizer::from_bytes(&bytes).is_err());
+        // Byte id outside the vocabulary.
+        let mut ids = valid_byte_ids();
+        ids[b'a' as usize] = 99;
+        let bytes = tiny_bytes(&ids, &[[0, 1]], &[[0, 2]], &[]);
+        assert!(Tokenizer::from_bytes(&bytes).is_err());
+        // Added-token id outside the vocabulary.
+        let bytes = tiny_bytes(&valid_byte_ids(), &[[0, 1]], &[[0, 2]], &[99]);
+        assert!(Tokenizer::from_bytes(&bytes).is_err());
+    }
+
+    #[test]
+    fn rejects_unsorted_merge_keys() {
+        let bytes = tiny_bytes(&valid_byte_ids(), &[[1, 2], [0, 1]], &[[0, 3], [1, 2]], &[]);
+        assert!(Tokenizer::from_bytes(&bytes).is_err());
+    }
 }

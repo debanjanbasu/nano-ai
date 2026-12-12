@@ -9,16 +9,15 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use console::Style;
-use nano_engine::model::{AsyncEngineHandle, GenerationReport, NanoEngine};
+use nano_engine::model::{AsyncEngineHandle, GenerationReport, MAX_CONTEXT_TOKENS, NanoEngine};
 use nano_engine::sampler::SamplingParams;
 use nano_engine::system_one::SystemOneRequest;
 
-use super::{DEFAULT_CHAT_MAX_TOKENS, DEFAULT_MODEL_PATH};
+use super::DEFAULT_MODEL_PATH;
 
 const MAX_HTTP_HEADER_LINE_BYTES: usize = 8 * 1024;
 const MAX_HTTP_HEADERS: usize = 64;
 const MAX_HTTP_BODY_BYTES: usize = 32 * 1024 * 1024;
-const MAX_COMPLETION_TOKENS: usize = 32_768;
 
 struct HttpRequest {
     method: String,
@@ -123,11 +122,21 @@ impl From<std::io::Error> for ReadHttpError {
     }
 }
 
-/// Build a 500 response body with a client-safe message; the detailed
-/// engine error is logged server-side only.
-fn engine_error_body(e: &nano_engine::Error) -> serde_json::Value {
+/// Map an engine error to an HTTP response: `InvalidArgument` is the client's
+/// fault (400 with its message); anything else is a 500 whose details stay in
+/// the server log.
+fn engine_error_body(e: &nano_engine::Error) -> (&'static str, serde_json::Value) {
+    if let nano_engine::Error::InvalidArgument(msg) = e {
+        return (
+            "400 Bad Request",
+            serde_json::json!({"error": {"message": msg.clone(), "type": "invalid_request_error"}}),
+        );
+    }
     eprintln!("engine error: {e}");
-    serde_json::json!({"error": {"message": "internal engine error", "type": "server_error"}})
+    (
+        "500 Internal Server Error",
+        serde_json::json!({"error": {"message": "internal engine error", "type": "server_error"}}),
+    )
 }
 
 fn reject(status: &'static str, message: impl Into<String>) -> ReadHttpError {
@@ -160,7 +169,42 @@ fn is_allowed_host(host: &str) -> bool {
             None => host,
         },
     };
-    matches!(name, "127.0.0.1" | "::1" | "localhost")
+    name == "127.0.0.1" || name == "::1" || name.eq_ignore_ascii_case("localhost")
+}
+
+/// An `Origin` header is allowed only when its authority is loopback, like
+/// `Host`: a browser page from any other origin must not reach this server.
+fn is_allowed_origin(origin: &str) -> bool {
+    let origin = origin.trim();
+    let authority = match origin.split_once("://") {
+        Some((_, rest)) => rest,
+        None => origin,
+    };
+    let authority = authority.split('/').next().unwrap_or_default();
+    !authority.is_empty() && is_allowed_host(authority)
+}
+
+/// HTTP/1.1 requires a `Host` header; whenever present, `Host` (and `Origin`,
+/// when sent) must be loopback.
+fn validate_host_origin(
+    version: &str,
+    host: Option<&str>,
+    origin: Option<&str>,
+) -> Result<(), ReadHttpError> {
+    if version.eq_ignore_ascii_case("HTTP/1.1") && host.is_none() {
+        return Err(reject("400 Bad Request", "missing Host header"));
+    }
+    if let Some(host) = host
+        && !is_allowed_host(host)
+    {
+        return Err(reject("403 Forbidden", "forbidden Host header"));
+    }
+    if let Some(origin) = origin
+        && !is_allowed_origin(origin)
+    {
+        return Err(reject("403 Forbidden", "forbidden Origin header"));
+    }
+    Ok(())
 }
 
 /// Read one request from a buffered connection. The caller owns the `BufReader` so
@@ -176,12 +220,14 @@ async fn read_http_request<R: tokio::io::AsyncBufRead + Unpin>(
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or_default().to_owned();
     let path = parts.next().unwrap_or_default().to_owned();
+    let version = parts.next().unwrap_or_default().to_owned();
     let mut content_length: Option<usize> = None;
     let mut transfer_encoding = String::new();
     let mut accept_encoding = String::new();
     let mut content_encoding = String::new();
     let mut connection = String::new();
     let mut host_header: Option<String> = None;
+    let mut origin_header: Option<String> = None;
     let mut header_count = 0_usize;
     let mut header_line = String::new();
     loop {
@@ -212,6 +258,8 @@ async fn read_http_request<R: tokio::io::AsyncBufRead + Unpin>(
                 v.clone_into(&mut connection);
             } else if k.eq_ignore_ascii_case("host") {
                 host_header = Some(v.to_owned());
+            } else if k.eq_ignore_ascii_case("origin") {
+                origin_header = Some(v.to_owned());
             }
         }
     }
@@ -234,11 +282,7 @@ async fn read_http_request<R: tokio::io::AsyncBufRead + Unpin>(
     }
     let body = decode_request_body(body, &content_encoding)
         .map_err(|e| reject("400 Bad Request", format!("undecodable request body: {e}")))?;
-    if let Some(host) = host_header.as_deref()
-        && !is_allowed_host(host)
-    {
-        return Err(reject("403 Forbidden", "forbidden Host header"));
-    }
+    validate_host_origin(&version, host_header.as_deref(), origin_header.as_deref())?;
     let keep_alive = !connection.eq_ignore_ascii_case("close");
     Ok(Some(HttpRequest {
         method,
@@ -331,7 +375,10 @@ fn extract_inline_images(v: &serde_json::Value) -> Result<Vec<Vec<u8>>, &'static
             .ok_or("`image` must be a base64 data URI string")?;
         out.push(extract_data_uri_image(url)?);
     }
-    if let Some(arr) = v.get("images").and_then(serde_json::Value::as_array) {
+    if let Some(images) = v.get("images") {
+        let arr = images
+            .as_array()
+            .ok_or("`images` must be an array")?;
         for item in arr {
             let url = item
                 .as_str()
@@ -342,11 +389,18 @@ fn extract_inline_images(v: &serde_json::Value) -> Result<Vec<Vec<u8>>, &'static
     Ok(out)
 }
 
+fn nonneg_int(v: &serde_json::Value) -> Option<u64> {
+    v.as_u64().or_else(|| {
+        v.as_f64()
+            .filter(|f| f.is_finite() && *f >= 0.0 && f.fract() == 0.0)
+            .map(|f| f as u64)
+    })
+}
+
 struct ChatInput {
     formatted_prompt: String,
     image_bytes: Option<Vec<u8>>,
     stream: bool,
-    max_tokens: usize,
     params: SamplingParams,
     stops: Vec<String>,
 }
@@ -358,11 +412,9 @@ fn parse_chat_body(body: &[u8]) -> Result<ChatInput, &'static str> {
         .and_then(serde_json::Value::as_array)
         .ok_or("missing `messages` array")?;
 
-    let mut system_prompt = NanoEngine::DEFAULT_SYSTEM_PROMPT.to_owned();
-    let mut formatted = String::new();
+    let mut messages: Vec<(String, String)> = Vec::new();
     let mut user_parts = Vec::new();
     let mut image_bytes: Option<Vec<u8>> = None;
-    let mut saw_system = false;
 
     for m in msgs {
         let role = m
@@ -400,37 +452,34 @@ fn parse_chat_body(body: &[u8]) -> Result<ChatInput, &'static str> {
             }
             _ => {}
         }
-        if role == "system" {
-            system_prompt.clone_from(&content);
-            saw_system = true;
-            let _ = write!(formatted, "<|im_start|>system\n{content}<|im_end|>\n");
-        } else {
-            if !saw_system {
-                saw_system = true;
-                let _ = write!(formatted, "<|im_start|>system\n{system_prompt}<|im_end|>\n");
-            }
-            if role == "user" {
-                user_parts.push(content.clone());
-            }
-            let _ = write!(formatted, "<|im_start|>{role}\n{content}<|im_end|>\n");
+        if role == "user" {
+            user_parts.push(content.clone());
         }
+        messages.push((role.to_owned(), content));
     }
-    if user_parts.iter().all(|p| p.trim().is_empty()) {
+    if image_bytes.is_none() && user_parts.iter().all(|p| p.trim().is_empty()) {
         return Err("prompt cannot be empty");
     }
-    formatted.push_str("<|im_start|>assistant\n<think>\n");
+    let formatted = NanoEngine::format_chat_messages(&messages, None);
 
+    // `max_tokens` / `max_completion_tokens` are accepted and ignored:
+    // generation runs until EOS, a stop sequence, cancellation, or the
+    // context window is full. There is no client-set token budget.
     let mut params = SamplingParams::default();
-    if let Some(tv) = v.get("temperature") {
+    let greedy = if let Some(tv) = v.get("temperature") {
         let t = tv
             .as_f64()
-            .filter(|t| t.is_finite() && *t >= 0.0)
+            .filter(|t| *t >= 0.0)
             .ok_or("`temperature` must be a non-negative number")?;
-        params.temperature = t as f32;
-        if params.temperature <= 0.0 {
-            params.top_k = 1;
+        let t = t as f32;
+        if !t.is_finite() {
+            return Err("`temperature` must be a non-negative number");
         }
-    }
+        params.temperature = t;
+        t <= 0.0
+    } else {
+        false
+    };
     if let Some(pv) = v.get("top_p") {
         let p = pv
             .as_f64()
@@ -438,24 +487,34 @@ fn parse_chat_body(body: &[u8]) -> Result<ChatInput, &'static str> {
             .ok_or("`top_p` must be a number in (0, 1]")?;
         params.top_p = p as f32;
     }
-
-    let max_tokens = match v
-        .get("max_tokens")
-        .or_else(|| v.get("max_completion_tokens"))
-    {
-        None => DEFAULT_CHAT_MAX_TOKENS,
-        Some(val) => {
-            let n = val.as_u64().or_else(|| {
-                val.as_f64()
-                    .filter(|f| f.is_finite() && *f >= 0.0 && f.fract() == 0.0)
-                    .map(|f| f as u64)
-            });
-            let Some(n) = n else {
-                return Err("`max_tokens` must be a non-negative integer");
-            };
-            (n as usize).min(MAX_COMPLETION_TOKENS)
+    if let Some(kv) = v.get("top_k") {
+        params.top_k = nonneg_int(kv)
+            .ok_or("`top_k` must be a non-negative integer")? as usize;
+    }
+    if let Some(mv) = v.get("min_p") {
+        let p = mv
+            .as_f64()
+            .filter(|p| p.is_finite() && *p >= 0.0 && *p <= 1.0)
+            .ok_or("`min_p` must be a number in [0, 1]")?;
+        params.min_p = p as f32;
+    }
+    if let Some(rv) = v.get("repetition_penalty") {
+        let p = rv
+            .as_f64()
+            .filter(|p| *p > 0.0)
+            .ok_or("`repetition_penalty` must be a positive number")?;
+        let p = p as f32;
+        if !p.is_finite() {
+            return Err("`repetition_penalty` must be a positive number");
         }
-    };
+        params.repetition_penalty = p;
+    }
+    if let Some(sv) = v.get("seed") {
+        params.seed = nonneg_int(sv).ok_or("`seed` must be a non-negative integer")?;
+    }
+    if greedy {
+        params.top_k = 1;
+    }
     let stream = v
         .get("stream")
         .and_then(serde_json::Value::as_bool)
@@ -473,21 +532,81 @@ fn parse_chat_body(body: &[u8]) -> Result<ChatInput, &'static str> {
         formatted_prompt: formatted,
         image_bytes,
         stream,
-        max_tokens,
         params,
         stops,
     })
 }
 
+fn find_stop(text: &str, stops: &[String]) -> Option<usize> {
+    stops.iter().filter_map(|s| text.find(s.as_str())).min()
+}
+
+enum Drain {
+    Piece(String),
+    Closed,
+    /// Client sent more bytes (pipelined next request);
+    /// buffered by `reader`, not a disconnect. Stop probing:
+    /// buffered bytes would make every later probe ready.
+    Data,
+    Gone,
+}
+
+/// Incremental stop-sequence scanner for streamed pieces.
+///
+/// `pending` only ever holds the un-emitted suffix: at most `hold`
+/// (longest stop - 1) bytes remain after each `feed`, so each piece scans
+/// only itself plus that overlap tail — never the whole output so far —
+/// and the retained tail is drained in place rather than copied.
+struct StopScanner {
+    stops: Vec<String>,
+    hold: usize,
+    pending: String,
+}
+
+impl StopScanner {
+    fn new(stops: Vec<String>) -> Self {
+        let hold = stops
+            .iter()
+            .map(String::len)
+            .max()
+            .unwrap_or(0)
+            .saturating_sub(1);
+        Self {
+            stops,
+            hold,
+            pending: String::new(),
+        }
+    }
+
+    /// Feed one piece; returns text safe to emit now (everything except a
+    /// suffix that could still grow into a stop sequence) and whether a
+    /// stop sequence was hit. On a hit the returned text ends before the
+    /// stop and anything after it is discarded.
+    fn feed(&mut self, piece: &str) -> (String, bool) {
+        self.pending.push_str(piece);
+        if let Some(pos) = find_stop(&self.pending, &self.stops) {
+            let emit = self.pending.get(..pos).unwrap_or_default().to_owned();
+            self.pending.clear();
+            return (emit, true);
+        }
+        let mut split = self.pending.len().saturating_sub(self.hold);
+        while split > 0 && !self.pending.is_char_boundary(split) {
+            split -= 1;
+        }
+        (self.pending.drain(..split).collect(), false)
+    }
+
+    /// Remaining held-back tail once generation ends without a stop.
+    fn finish(&mut self) -> String {
+        std::mem::take(&mut self.pending)
+    }
+}
+
 fn trim_stops(text: &str, stops: &[String]) -> (String, bool) {
-    stops
-        .iter()
-        .filter_map(|s| text.find(s.as_str()))
-        .min()
-        .map_or_else(
-            || (text.to_owned(), false),
-            |pos| (text.get(..pos).unwrap_or(text).to_owned(), true),
-        )
+    find_stop(text, stops).map_or_else(
+        || (text.to_owned(), false),
+        |pos| (text.get(..pos).unwrap_or(text).to_owned(), true),
+    )
 }
 
 fn build_chat_json(
@@ -542,28 +661,40 @@ fn format_sse_chunk(delta: &serde_json::Value, finish_reason: Option<&str>) -> S
 }
 
 fn parse_dimensions(v: &serde_json::Value) -> Result<usize, &'static str> {
-    match v.get("dimensions") {
-        None => Ok(2048),
-        Some(d) => {
-            let n = d.as_u64().or_else(|| {
-                d.as_f64()
-                    .filter(|f| f.is_finite() && *f >= 0.0 && f.fract() == 0.0)
-                    .map(|f| f as u64)
-            });
-            match n {
-                Some(n) if (64..=2048).contains(&n) => Ok(n as usize),
-                _ => Err("`dimensions` must be an integer between 64 and 2048"),
-            }
+    v.get("dimensions").map_or(Ok(2048), |d| {
+        let n = d.as_u64().or_else(|| {
+            d.as_f64()
+                .filter(|f| f.is_finite() && *f >= 0.0 && f.fract() == 0.0)
+                .map(|f| f as u64)
+        });
+        match n {
+            Some(n) if (64..=2048).contains(&n) => Ok(n as usize),
+            _ => Err("`dimensions` must be an integer between 64 and 2048"),
         }
+    })
+}
+
+/// Embeddings require an `input` string; absent or non-string is a 400.
+fn parse_embedding_input(v: &serde_json::Value) -> Result<String, &'static str> {
+    match v.get("input") {
+        Some(serde_json::Value::String(s)) => Ok(s.clone()),
+        Some(_) => Err("`input` must be a string"),
+        None => Err("`input` is required"),
     }
 }
 
-async fn handle_request<S: tokio::io::AsyncWrite + Unpin>(
+/// Handle one request; returns whether the connection may stay open
+/// afterwards (streaming chat responses always close it).
+async fn handle_request<
+    S: tokio::io::AsyncWrite + Unpin,
+    R: tokio::io::AsyncBufRead + Unpin,
+>(
     stream: &mut S,
+    reader: &mut R,
     req: &HttpRequest,
     handle: &AsyncEngineHandle,
-) {
-    use tokio::io::AsyncWriteExt as _;
+) -> bool {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
 
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/health") => {
@@ -626,13 +757,13 @@ async fn handle_request<S: tokio::io::AsyncWrite + Unpin>(
                         req.keep_alive,
                     )
                     .await;
-                    return;
+                    return req.keep_alive;
                 }
             };
             if input.stream {
                 let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
                 if stream.write_all(head.as_bytes()).await.is_err() {
-                    return;
+                    return false;
                 }
                 let role_chunk = format_sse_chunk(
                     &serde_json::json!({"role": "assistant", "content": ""}),
@@ -642,75 +773,48 @@ async fn handle_request<S: tokio::io::AsyncWrite + Unpin>(
 
                 let (piece_tx, mut piece_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
                 let gen_handle = handle.clone();
-                let max_tok = input.max_tokens;
                 let stops = input.stops.clone();
                 let gen_task = tokio::spawn(async move {
                     if let Some(img) = input.image_bytes {
                         gen_handle
-                            .generate_multimodal(
-                                img,
-                                input.formatted_prompt,
-                                max_tok,
-                                input.params,
-                                Some(piece_tx),
-                            )
+                            .generate_multimodal(img, input.formatted_prompt, input.params, Some(piece_tx))
                             .await
                     } else {
                         gen_handle
-                            .generate_text(
-                                input.formatted_prompt,
-                                max_tok,
-                                input.params,
-                                Some(piece_tx),
-                            )
+                            .generate_text(input.formatted_prompt, input.params, Some(piece_tx))
                             .await
                     }
                 });
-                // Hold back up to (longest stop - 1) bytes so a stop sequence split
-                // across two streamed chunks is still detected.
-                let hold = stops
-                    .iter()
-                    .map(String::len)
-                    .max()
-                    .unwrap_or(0)
-                    .saturating_sub(1);
-                let mut pending = String::new();
+                let mut scanner = StopScanner::new(stops);
                 let mut hit_stop = false;
                 while let Some(piece) = piece_rx.recv().await {
-                    pending.push_str(&piece);
-                    let (emit, hit) = trim_stops(&pending, &stops);
-                    if hit {
-                        hit_stop = true;
-                        if !emit.is_empty() {
-                            let chunk =
-                                format_sse_chunk(&serde_json::json!({"content": emit}), None);
-                            if stream.write_all(chunk.as_bytes()).await.is_err() {
-                                return;
-                            }
-                        }
-                        gen_task.abort();
-                        break;
-                    }
-                    let mut split = pending.len().saturating_sub(hold);
-                    while !pending.is_char_boundary(split) {
-                        split -= 1;
-                    }
-                    let (send, rest) = pending.split_at(split);
-                    if !send.is_empty() {
-                        let chunk = format_sse_chunk(&serde_json::json!({"content": send}), None);
+                    let (emit, hit) = scanner.feed(&piece);
+                    if !emit.is_empty() {
+                        let chunk =
+                            format_sse_chunk(&serde_json::json!({"content": emit}), None);
                         if stream.write_all(chunk.as_bytes()).await.is_err() {
-                            return;
+                            gen_task.abort();
+                            return false;
                         }
                         let _ = stream.flush().await;
                     }
-                    pending = rest.to_owned();
-                }
-                if !hit_stop && !pending.is_empty() {
-                    let chunk = format_sse_chunk(&serde_json::json!({"content": pending}), None);
-                    if stream.write_all(chunk.as_bytes()).await.is_err() {
-                        return;
+                    if hit {
+                        hit_stop = true;
+                        gen_task.abort();
+                        break;
                     }
-                    let _ = stream.flush().await;
+                }
+                if !hit_stop {
+                    let tail = scanner.finish();
+                    if !tail.is_empty() {
+                        let chunk =
+                            format_sse_chunk(&serde_json::json!({"content": tail}), None);
+                        if stream.write_all(chunk.as_bytes()).await.is_err() {
+                            gen_task.abort();
+                            return false;
+                        }
+                        let _ = stream.flush().await;
+                    }
                 }
                 let mut length_end = false;
                 let failure = if hit_stop {
@@ -718,27 +822,25 @@ async fn handle_request<S: tokio::io::AsyncWrite + Unpin>(
                 } else {
                     match gen_task.await {
                         Ok(Ok(rep)) => {
-                            length_end = rep.generated_tokens >= max_tok;
+                            length_end =
+                                rep.prompt_tokens + rep.generated_tokens >= MAX_CONTEXT_TOKENS;
                             None
                         }
-                        Ok(Err(e)) => Some(e.to_string()),
-                        Err(_) => Some("generation task failed".to_owned()),
+                        Ok(Err(e)) => Some(engine_error_body(&e).1),
+                        Err(e) => {
+                            eprintln!("chat completion failed: {e}");
+                            Some(serde_json::json!({"error": {"message": "internal engine error", "type": "server_error"}}))
+                        }
                     }
                 };
-                if let Some(msg) = failure {
-                    eprintln!("chat completion failed: {msg}");
-                    let err = format!(
-                        "data: {}\n\n",
-                        serde_json::json!({"error": {"message": "internal engine error", "type": "server_error"}})
-                    );
+                if let Some(body) = failure {
+                    let err = format!("data: {body}\n\n");
                     let _ = stream.write_all(err.as_bytes()).await;
                     let _ = stream.write_all(b"data: [DONE]\n\n").await;
                     let _ = stream.flush().await;
-                    return;
+                    return false;
                 }
-                let finish = if hit_stop {
-                    "stop"
-                } else if length_end {
+                let finish = if length_end && !hit_stop {
                     "length"
                 } else {
                     "stop"
@@ -747,64 +849,75 @@ async fn handle_request<S: tokio::io::AsyncWrite + Unpin>(
                 let _ = stream.write_all(end.as_bytes()).await;
                 let _ = stream.write_all(b"data: [DONE]\n\n").await;
                 let _ = stream.flush().await;
-            } else {
+                return false;
+            }
                 // Drain pieces like streaming so a stop sequence is caught
                 // mid-generation; dropping `piece_rx` stops the engine,
-                // which still returns its GenerationReport.
+                // which still returns its GenerationReport. While draining,
+                // also watch the read side: if the client disconnects
+                // (EOF), abort generation instead of burning it to the end.
                 let stops = input.stops.clone();
-                let max_tok = input.max_tokens;
                 let (piece_tx, mut piece_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
                 let gen_handle = handle.clone();
                 let gen_task = tokio::spawn(async move {
                     if let Some(img) = input.image_bytes {
                         gen_handle
-                            .generate_multimodal(
-                                img,
-                                input.formatted_prompt,
-                                max_tok,
-                                input.params,
-                                Some(piece_tx),
-                            )
+                            .generate_multimodal(img, input.formatted_prompt, input.params, Some(piece_tx))
                             .await
                     } else {
                         gen_handle
-                            .generate_text(
-                                input.formatted_prompt,
-                                max_tok,
-                                input.params,
-                                Some(piece_tx),
-                            )
+                            .generate_text(input.formatted_prompt, input.params, Some(piece_tx))
                             .await
                     }
                 });
-                let hold = stops
-                    .iter()
-                    .map(String::len)
-                    .max()
-                    .unwrap_or(0)
-                    .saturating_sub(1);
-                let mut pending = String::new();
-                while let Some(piece) = piece_rx.recv().await {
-                    pending.push_str(&piece);
-                    let (_, hit) = trim_stops(&pending, &stops);
-                    if hit {
-                        break;
+                let mut scanner = StopScanner::new(stops.clone());
+                let mut probe = true;
+                let mut disconnected = false;
+                loop {
+                    let drain = if probe {
+                        tokio::select! {
+                            biased;
+                            piece = piece_rx.recv() => piece.map_or(Drain::Closed, Drain::Piece),
+                            res = reader.fill_buf() => res.map_or(Drain::Gone, |buf| {
+                                if buf.is_empty() {
+                                    Drain::Gone
+                                } else {
+                                    Drain::Data
+                                }
+                            }),
+                        }
+                    } else {
+                        piece_rx.recv().await.map_or(Drain::Closed, Drain::Piece)
+                    };
+                    match drain {
+                        Drain::Piece(piece) => {
+                            let (_, hit) = scanner.feed(&piece);
+                            if hit {
+                                break;
+                            }
+                        }
+                        Drain::Data => probe = false,
+                        Drain::Closed => break,
+                        Drain::Gone => {
+                            disconnected = true;
+                            break;
+                        }
                     }
-                    let mut split = pending.len().saturating_sub(hold);
-                    while !pending.is_char_boundary(split) {
-                        split -= 1;
-                    }
-                    pending = pending[split..].to_owned();
+                }
+                if disconnected {
+                    gen_task.abort();
+                    return false;
                 }
                 drop(piece_rx);
                 match gen_task.await {
                     Ok(Ok(rep)) => {
                         let (content, hit_stop) = trim_stops(&rep.text, &stops);
-                        let finish = if !hit_stop && rep.generated_tokens >= max_tok {
-                            "length"
-                        } else {
-                            "stop"
-                        };
+                        let finish =
+                            if !hit_stop && rep.prompt_tokens + rep.generated_tokens >= MAX_CONTEXT_TOKENS {
+                                "length"
+                            } else {
+                                "stop"
+                            };
                         let body = build_chat_json(&content, &rep, finish);
                         if write_json_response(
                             stream,
@@ -816,14 +929,15 @@ async fn handle_request<S: tokio::io::AsyncWrite + Unpin>(
                         .await
                         .is_err()
                         {
-                            return;
+                            return false;
                         }
                     }
                     Ok(Err(e)) => {
+                        let (status, body) = engine_error_body(&e);
                         let _ = write_json_response(
                             stream,
-                            "500 Internal Server Error",
-                            &engine_error_body(&e),
+                            status,
+                            &body,
                             &req.accept_encoding,
                             req.keep_alive,
                         )
@@ -841,7 +955,6 @@ async fn handle_request<S: tokio::io::AsyncWrite + Unpin>(
                         .await;
                     }
                 }
-            }
         }
         ("POST", "/v1/systemone") => {
             let mut s1_req: SystemOneRequest = match serde_json::from_slice(&req.body) {
@@ -855,7 +968,7 @@ async fn handle_request<S: tokio::io::AsyncWrite + Unpin>(
                         req.keep_alive,
                     )
                     .await;
-                    return;
+                    return req.keep_alive;
                 }
             };
             if let Ok(raw_v) = serde_json::from_slice::<serde_json::Value>(&req.body) {
@@ -870,7 +983,7 @@ async fn handle_request<S: tokio::io::AsyncWrite + Unpin>(
                             req.keep_alive,
                         )
                         .await;
-                        return;
+                    return req.keep_alive;
                     }
                 }
             }
@@ -882,10 +995,7 @@ async fn handle_request<S: tokio::io::AsyncWrite + Unpin>(
                         serde_json::json!({"error": {"message": "internal engine error", "type": "server_error"}})
                     }),
                 ),
-                Err(e) => (
-                    "500 Internal Server Error",
-                    engine_error_body(&e),
-                ),
+                Err(e) => engine_error_body(&e),
             };
             let _ =
                 write_json_response(stream, status, &body, &req.accept_encoding, req.keep_alive)
@@ -901,7 +1011,7 @@ async fn handle_request<S: tokio::io::AsyncWrite + Unpin>(
                     req.keep_alive,
                 )
                 .await;
-                return;
+                    return req.keep_alive;
             };
             let dim = match parse_dimensions(&v) {
                 Ok(d) => d,
@@ -914,27 +1024,23 @@ async fn handle_request<S: tokio::io::AsyncWrite + Unpin>(
                         req.keep_alive,
                     )
                     .await;
-                    return;
+                    return req.keep_alive;
                 }
             };
-            if let Some(input) = v.get("input")
-                && !input.is_string()
-            {
-                let _ = write_json_response(
-                    stream,
-                    "400 Bad Request",
-                    &serde_json::json!({"error": {"message": "`input` must be a string", "type": "invalid_request_error"}}),
-                    &req.accept_encoding,
-                    req.keep_alive,
-                )
-                .await;
-                return;
-            }
-            let text = v
-                .get("input")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("")
-                .to_owned();
+            let text = match parse_embedding_input(&v) {
+                Ok(t) => t,
+                Err(msg) => {
+                    let _ = write_json_response(
+                        stream,
+                        "400 Bad Request",
+                        &serde_json::json!({"error": {"message": msg, "type": "invalid_request_error"}}),
+                        &req.accept_encoding,
+                        req.keep_alive,
+                    )
+                    .await;
+                    return req.keep_alive;
+                }
+            };
             let images = match extract_inline_images(&v) {
                 Ok(imgs) => imgs,
                 Err(msg) => {
@@ -946,7 +1052,7 @@ async fn handle_request<S: tokio::io::AsyncWrite + Unpin>(
                         req.keep_alive,
                     )
                     .await;
-                    return;
+                    return req.keep_alive;
                 }
             };
             let (status, body) = match handle.embed(text, images, dim).await {
@@ -962,7 +1068,7 @@ async fn handle_request<S: tokio::io::AsyncWrite + Unpin>(
                         }],
                     }),
                 ),
-                Err(e) => ("500 Internal Server Error", engine_error_body(&e)),
+                Err(e) => engine_error_body(&e),
             };
             let _ =
                 write_json_response(stream, status, &body, &req.accept_encoding, req.keep_alive)
@@ -984,6 +1090,7 @@ async fn handle_request<S: tokio::io::AsyncWrite + Unpin>(
             .await;
         }
     }
+    req.keep_alive
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -1010,7 +1117,7 @@ pub async fn run_serve(args: &[String]) -> nano_engine::Result<()> {
     while idx < args.len() {
         match args[idx].as_str() {
             "--model" => {
-                model_path = PathBuf::from(super::cli::flag_value(args, &mut idx, "--model")?)
+                model_path = PathBuf::from(super::cli::flag_value(args, &mut idx, "--model")?);
             }
             "--host" => host = super::cli::flag_value(args, &mut idx, "--host")?.to_owned(),
             "--port" => port = super::cli::flag_value_parse(args, &mut idx, "--port")?,
@@ -1059,7 +1166,7 @@ pub async fn run_serve(args: &[String]) -> nano_engine::Result<()> {
             // must not lose bytes prefetched here.
             let mut reader = tokio::io::BufReader::new(rd);
             loop {
-                let mut req = match tokio::time::timeout(
+                let req = match tokio::time::timeout(
                     READ_REQUEST_TIMEOUT,
                     read_http_request(&mut reader),
                 )
@@ -1084,18 +1191,10 @@ pub async fn run_serve(args: &[String]) -> nano_engine::Result<()> {
                         break;
                     }
                 };
-                // Streaming chat completions close after the response; everything
-                // else honors keep-alive. One computed value drives both the
-                // response header and the loop.
-                let is_streaming_chat = req.method == "POST"
-                    && req.path == "/v1/chat/completions"
-                    && serde_json::from_slice::<serde_json::Value>(&req.body)
-                        .ok()
-                        .and_then(|v| v.get("stream").and_then(serde_json::Value::as_bool))
-                        .unwrap_or(false);
-                let keep_alive = req.keep_alive && !is_streaming_chat;
-                req.keep_alive = keep_alive;
-                handle_request(&mut wr, &req, &h).await;
+                // The handler decides whether the connection stays open
+                // (it parses `stream` from the chat body itself; no
+                // second pre-parse of the body here).
+                let keep_alive = handle_request(&mut wr, &mut reader, &req, &h).await;
                 if !keep_alive {
                     break;
                 }
@@ -1129,7 +1228,6 @@ mod tests {
         let parsed = parse_chat_body(&serde_json::to_vec(&body).unwrap()).unwrap();
         assert!(parsed.formatted_prompt.contains("What is this document?"));
         assert_eq!(parsed.image_bytes.as_deref(), Some(b"Hello".as_slice()));
-        assert_eq!(parsed.max_tokens, 64);
         assert_eq!(parsed.stops, vec!["END".to_owned()]);
     }
 
@@ -1164,39 +1262,28 @@ mod tests {
         let mut body = serde_json::json!({
             "messages": [{"role": "user", "content": "hi"}]
         });
-        body.as_object_mut()
-            .unwrap()
-            .extend(extra.as_object().unwrap().clone());
+        let serde_json::Value::Object(extra) = extra else {
+            unreachable!("test helper expects a JSON object")
+        };
+        body.as_object_mut().unwrap().extend(extra);
         parse_chat_body(&serde_json::to_vec(&body).unwrap())
     }
 
     #[test]
     fn chat_body_validation() {
-        for bad in [
+        // `max_tokens` / `max_completion_tokens` are accepted and ignored,
+        // whatever their value or shape.
+        for ignored in [
             serde_json::json!({"max_tokens": -1}),
             serde_json::json!({"max_tokens": 1.5}),
             serde_json::json!({"max_tokens": "64"}),
             serde_json::json!({"max_tokens": true}),
             serde_json::json!({"max_tokens": null}),
+            serde_json::json!({"max_tokens": 999_999}),
             serde_json::json!({"max_completion_tokens": -2}),
         ] {
-            assert_eq!(
-                parse_with(bad).err(),
-                Some("`max_tokens` must be a non-negative integer")
-            );
+            assert!(parse_with(ignored).is_ok());
         }
-        assert_eq!(
-            parse_with(serde_json::json!({"max_tokens": 64.0}))
-                .unwrap()
-                .max_tokens,
-            64
-        );
-        assert_eq!(
-            parse_with(serde_json::json!({"max_tokens": 999_999}))
-                .unwrap()
-                .max_tokens,
-            MAX_COMPLETION_TOKENS
-        );
         assert_eq!(
             parse_with(serde_json::json!({"temperature": -0.1})).err(),
             Some("`temperature` must be a non-negative number")
@@ -1206,6 +1293,19 @@ mod tests {
             Some("`temperature` must be a non-negative number")
         );
         assert!(parse_with(serde_json::json!({"temperature": 0})).is_ok());
+        // No upper cap on temperature, but a value that overflows f32 on
+        // cast is rejected.
+        assert_eq!(
+            parse_with(serde_json::json!({"temperature": 5.0}))
+                .unwrap()
+                .params
+                .temperature,
+            5.0
+        );
+        assert_eq!(
+            parse_with(serde_json::json!({"temperature": 1e300})).err(),
+            Some("`temperature` must be a non-negative number")
+        );
         assert_eq!(
             parse_with(serde_json::json!({"top_p": 1.5})).err(),
             Some("`top_p` must be a number in (0, 1]")
@@ -1215,6 +1315,161 @@ mod tests {
             Some("`top_p` must be a number in (0, 1]")
         );
         assert!(parse_with(serde_json::json!({"top_p": 1.0})).is_ok());
+        let params = parse_with(serde_json::json!({
+            "top_k": 40,
+            "min_p": 0.05,
+            "repetition_penalty": 1.2,
+            "seed": 7
+        }))
+        .unwrap()
+        .params;
+        assert_eq!(params.top_k, 40);
+        assert_eq!(params.min_p, 0.05);
+        assert_eq!(params.repetition_penalty, 1.2);
+        assert_eq!(params.seed, 7);
+        assert_eq!(
+            parse_with(serde_json::json!({"top_k": -1})).err(),
+            Some("`top_k` must be a non-negative integer")
+        );
+        assert_eq!(
+            parse_with(serde_json::json!({"top_k": 1.5})).err(),
+            Some("`top_k` must be a non-negative integer")
+        );
+        assert_eq!(
+            parse_with(serde_json::json!({"min_p": 1.5})).err(),
+            Some("`min_p` must be a number in [0, 1]")
+        );
+        assert_eq!(
+            parse_with(serde_json::json!({"repetition_penalty": 0})).err(),
+            Some("`repetition_penalty` must be a positive number")
+        );
+        assert_eq!(
+            parse_with(serde_json::json!({"seed": -1})).err(),
+            Some("`seed` must be a non-negative integer")
+        );
+        // temperature 0 is greedy regardless of an explicit top_k.
+        assert_eq!(
+            parse_with(serde_json::json!({"temperature": 0, "top_k": 40}))
+                .unwrap()
+                .params
+                .top_k,
+            1
+        );
+    }
+
+    #[test]
+    fn image_only_chat_parses() {
+        let body = serde_json::json!({
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,SGVsbG8="}}
+                ]
+            }]
+        });
+        let parsed = parse_chat_body(&serde_json::to_vec(&body).unwrap()).unwrap();
+        assert_eq!(parsed.image_bytes.as_deref(), Some(b"Hello".as_slice()));
+    }
+
+    #[test]
+    fn embedding_input_required() {
+        assert_eq!(
+            parse_embedding_input(&serde_json::json!({})).err(),
+            Some("`input` is required")
+        );
+        assert_eq!(
+            parse_embedding_input(&serde_json::json!({"input": 42})).err(),
+            Some("`input` must be a string")
+        );
+        assert_eq!(
+            parse_embedding_input(&serde_json::json!({"input": "hi"})).unwrap(),
+            "hi"
+        );
+    }
+
+    #[test]
+    fn images_non_array_rejected() {
+        assert_eq!(
+            extract_inline_images(&serde_json::json!({"images": "data:image/png;base64,SGVsbG8="}))
+                .err(),
+            Some("`images` must be an array")
+        );
+        assert_eq!(
+            extract_inline_images(&serde_json::json!({"images": 42})).err(),
+            Some("`images` must be an array")
+        );
+        assert_eq!(
+            extract_inline_images(&serde_json::json!({"images": [42]})).err(),
+            Some("each entry in `images` must be a base64 data URI string")
+        );
+        assert_eq!(
+            extract_inline_images(&serde_json::json!({"images": []})).unwrap(),
+            Vec::<Vec<u8>>::new()
+        );
+        assert_eq!(
+            extract_inline_images(&serde_json::json!({"image": 42})).err(),
+            Some("`image` must be a base64 data URI string")
+        );
+    }
+
+    #[test]
+    fn host_origin_validation() {
+        assert!(is_allowed_origin("http://127.0.0.1:8080"));
+        assert!(is_allowed_origin("http://localhost"));
+        assert!(is_allowed_host("LOCALHOST:8080"));
+        assert!(!is_allowed_origin("https://example.com"));
+        assert!(!is_allowed_origin("http://192.168.1.1:8080"));
+        assert!(!is_allowed_origin("null"));
+        assert!(validate_host_origin(
+            "HTTP/1.1",
+            Some("127.0.0.1:8080"),
+            Some("http://localhost:8080")
+        )
+        .is_ok());
+        assert!(validate_host_origin("HTTP/1.0", None, None).is_ok());
+        assert!(matches!(
+            validate_host_origin("HTTP/1.1", None, None),
+            Err(ReadHttpError::Rejected(r)) if r.status == "400 Bad Request"
+        ));
+        assert!(matches!(
+            validate_host_origin("HTTP/1.1", Some("example.com"), None),
+            Err(ReadHttpError::Rejected(r)) if r.status == "403 Forbidden"
+        ));
+        assert!(matches!(
+            validate_host_origin("HTTP/1.1", Some("127.0.0.1"), Some("https://example.com")),
+            Err(ReadHttpError::Rejected(r)) if r.status == "403 Forbidden"
+        ));
+    }
+
+    #[test]
+    fn stop_scanner_incremental() {
+        // Stop split across pieces, with text after it in the last piece.
+        let mut scanner = StopScanner::new(vec!["END".to_owned()]);
+        let mut out = String::new();
+        let (emit, hit) = scanner.feed("hello E");
+        assert!(!hit);
+        out.push_str(&emit);
+        let (emit, hit) = scanner.feed("ND world");
+        assert!(hit);
+        out.push_str(&emit);
+        assert_eq!(out, "hello ");
+        // No stop: held-back tail flushes via finish().
+        let mut scanner = StopScanner::new(vec!["END".to_owned()]);
+        let mut out = scanner.feed("hello").0;
+        out.push_str(&scanner.finish());
+        assert_eq!(out, "hello");
+        // No stops: everything emits immediately.
+        let mut scanner = StopScanner::new(Vec::new());
+        assert_eq!(scanner.feed("abc"), ("abc".to_owned(), false));
+        assert_eq!(scanner.finish(), "");
+        // Multi-byte text survives holdback on char boundaries.
+        let mut scanner = StopScanner::new(vec!["END".to_owned()]);
+        let mut out = String::new();
+        for piece in ["héllo ", "wörld"] {
+            out.push_str(&scanner.feed(piece).0);
+        }
+        out.push_str(&scanner.finish());
+        assert_eq!(out, "héllo wörld");
     }
 
     #[test]

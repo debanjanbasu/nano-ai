@@ -77,13 +77,11 @@ class NanoServer:
     def chat(
         self,
         prompt: str,
-        max_tokens: int = 2048,
     ) -> tuple[str, dict[str, Any]]:
         t0 = time.time()
         payload: dict[str, Any] = {
             "model": "yowie-2b",
             "messages": [{"role": "user", "content": prompt}],
-            "max_tokens": max_tokens,
         }
         res = http_json(
             f"{self.base}/v1/chat/completions",
@@ -129,9 +127,9 @@ class NanoServer:
 _request_errors: list[str] = []
 
 
-def ask(srv: Any, prompt: str, max_tokens: int, tps_list: list[float]) -> tuple[str, dict[str, Any]]:
+def ask(srv: Any, prompt: str, tps_list: list[float]) -> tuple[str, dict[str, Any]]:
     try:
-        resp, meta = srv.chat(prompt, max_tokens=max_tokens)
+        resp, meta = srv.chat(prompt)
     except Exception as e:
         # One failed/timed-out request must not abort the whole bench: count the
         # item incorrect (empty reply) and continue with the next one.
@@ -414,7 +412,6 @@ def bench_model(
     mmlu_pro_n: int = 0,
     rust_nightly_n: int = 0,
     s1_vision: bool = True,
-    max_tokens: int = 2048,
     verify_rust: bool = False,
 ) -> dict[str, Any]:
     out: dict[str, Any] = {
@@ -437,7 +434,7 @@ def bench_model(
                     "Implement the following Rust function completely. Return ONLY valid Rust code inside a ```rust block "
                     "(no `fn main`).\n\n" + ex["prompt"]
                 )
-                resp, meta = ask(srv, prompt, max_tokens, tps_list)
+                resp, meta = ask(srv, prompt, tps_list)
                 ok, err = run_rust_check(ex["prompt"], resp, ex["tests"])
                 passed += int(ok)
                 v_ok = ok
@@ -451,7 +448,7 @@ def bench_model(
                         "Fix the bug and return ONLY the complete corrected Rust function inside a ```rust block "
                         "(no `fn main`).\n\n" + ex["prompt"]
                     )
-                    resp2, meta2 = ask(srv, fix_prompt, max_tokens, tps_list)
+                    resp2, meta2 = ask(srv, fix_prompt, tps_list)
                     v_ok, _ = run_rust_check(ex["prompt"], resp2, ex["tests"])
                     print(
                         f"    [rust {i+1}/{min(rs_n, len(ds))}] FAIL->retry {'PASS' if v_ok else 'FAIL'} "
@@ -486,7 +483,7 @@ def bench_model(
                         "Implement the following TypeScript function completely. Return ONLY valid TypeScript code inside a ```typescript block.\n\n"
                         + ex["prompt"]
                     )
-                    resp, meta = ask(srv, prompt, max_tokens, tps_list)
+                    resp, meta = ask(srv, prompt, tps_list)
                     ok, _err = run_ts_check(ex["prompt"], resp, ex["tests"])
                     passed += int(ok)
                     print(f"    [ts   {i+1}/{min(ts_n, len(ds))}] {'PASS' if ok else 'FAIL'} tok={meta['completion_tokens']} tok/s={meta['tok_s']:.1f} ({meta['wall_s']:.1f}s)", flush=True)
@@ -528,7 +525,7 @@ def bench_model(
                     f"A) {opts[0]}\nB) {opts[1]}\nC) {opts[2]}\nD) {opts[3]}\n\n"
                     "Answer with ONLY the single letter (A, B, C, or D) on the final line."
                 )
-                resp, meta = ask(srv, prompt, max_tokens, tps_list)
+                resp, meta = ask(srv, prompt, tps_list)
                 m_ans = re.findall(r"\b([A-D])\b", resp.strip()[-120:])
                 pred = m_ans[-1] if m_ans else ""
                 passed += int(pred == gold_letter)
@@ -544,7 +541,7 @@ def bench_model(
                 ex = ds[i]
                 gold = extract_last_number(ex["answer"])
                 prompt = f"Solve this math problem step by step and end with the final numeric answer on the last line.\n\n{ex['question']}"
-                resp, meta = ask(srv, prompt, max_tokens, tps_list)
+                resp, meta = ask(srv, prompt, tps_list)
                 pred = extract_last_number(resp)
                 ok = numbers_equal(pred, gold)
                 passed += int(ok)
@@ -560,7 +557,7 @@ def bench_model(
             for i in range(total):
                 ex = ds[i]
                 prompt = f"Solve the following math problem step by step and put your final answer inside \\boxed{{}}.\n\n{ex['problem']}"
-                resp, meta = ask(srv, prompt, max_tokens, tps_list)
+                resp, meta = ask(srv, prompt, tps_list)
                 pred = extract_boxed(resp) or extract_last_number(resp)
                 ok = math_equal(pred, ex["answer"])
                 passed += int(ok)
@@ -594,7 +591,7 @@ def bench_model(
                         f"Reason carefully and end your response with `Answer: X` where X is A, B, C, or D."
                     )
                     valid = "ABCD"
-                resp, meta = ask(srv, prompt, max_tokens, tps_list)
+                resp, meta = ask(srv, prompt, tps_list)
                 pred = extract_choice_letter(resp, valid)
                 gold = gpqa_gold_letter(ex["answer"], options)
                 ok = pred is not None and gold is not None and pred == gold
@@ -616,7 +613,7 @@ def bench_model(
                     f"{ex['question']}\n\n{opts}\n\n"
                     f"Reason carefully and end your response with `Answer: X` where X is one of {valid}."
                 )
-                resp, meta = ask(srv, prompt, max_tokens, tps_list)
+                resp, meta = ask(srv, prompt, tps_list)
                 pred = extract_choice_letter(resp, valid)
                 ok = pred == ex["answer"].strip().upper()
                 passed += int(ok)
@@ -641,7 +638,7 @@ def bench_model(
                         f"In modern Rust (`rustc 1.94..1.102`), what is the exact stabilization feature name "
                         f"and version for `{ex['item']}` in `{ex['module']}`? Show its signature."
                     )
-                resp, meta = ask(srv, prompt, max_tokens, tps_list)
+                resp, meta = ask(srv, prompt, tps_list)
                 low = resp.lower()
                 hit = ex["feature"].lower() in low or (
                     ex["kind"] == "stable" and ex["version_or_issue"] in resp and ex["item"].lower() in low
@@ -703,7 +700,6 @@ def main() -> None:
     ap.add_argument("--bin", type=Path, default=Path("target/release/nano-ai"))
     ap.add_argument("--model", type=Path, default=Path("models/yowie-2b/yowie-2b.bin"))
     ap.add_argument("--label", type=str, default="Yowie-2B")
-    ap.add_argument("--max-tokens", type=int, default=2048)
     ap.add_argument("--rust", type=int, default=10)
     ap.add_argument("--ts", type=int, default=10)
     ap.add_argument("--swe", type=int, default=12)
@@ -731,7 +727,6 @@ def main() -> None:
         args.mmlu_pro,
         args.rust_nightly,
         not args.no_s1_vision,
-        args.max_tokens,
         args.verify_rust,
     )
     args.out.parent.mkdir(parents=True, exist_ok=True)

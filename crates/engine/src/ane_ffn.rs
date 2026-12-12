@@ -447,11 +447,6 @@ impl AneState {
     }
 
     #[must_use]
-    pub const fn is_active(&self) -> bool {
-        !matches!(self, Self::Off(_))
-    }
-
-    #[must_use]
     pub fn status_json(&self) -> serde_json::Value {
         match self {
             Self::Off(reason) => serde_json::json!({"enabled": false, "reason": reason}),
@@ -863,21 +858,6 @@ pub enum VisionAneState {
 }
 
 impl VisionAneState {
-    /// Synchronously compile (or load cached) Vision ANE MIL program on demand.
-    pub fn compile_program() -> Result<Arc<Program>, String> {
-        if let Some(reason) = ane::unavailable() {
-            return Err(reason);
-        }
-        Program::compile(
-            &vision_program_text(),
-            &placeholder_blob(),
-            VIS_CACHE_TAG,
-            COMPILE_LIMIT,
-        )
-        .map(Arc::new)
-        .map_err(|e| e.to_string())
-    }
-
     /// Compile the vision MLP program in the background on any chip; failures fall back to the GPU.
     /// (iPhone SE 3: ~3.2 s per image with the ANE against ~5.3 s on the GPU alone.)
     #[must_use]

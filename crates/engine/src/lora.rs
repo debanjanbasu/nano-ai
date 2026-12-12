@@ -155,6 +155,7 @@ pub(crate) fn softmax_f32(logits: &[f32]) -> Vec<f32> {
 
 fn read_tensor_as_f32(artifact: &MappedArtifact, name: &str) -> crate::Result<Vec<f32>> {
     let d = artifact.descriptor(name)?;
+    crate::artifact::validate_tensor_descriptor(name, d)?;
     let elem_size = match d.dtype {
         TensorDtype::F32 => 4_usize,
         TensorDtype::Bf16 => 2,
@@ -243,10 +244,14 @@ impl LoraAdapter {
     pub fn from_artifact(artifact: MappedArtifact, fallback_name: &str) -> crate::Result<Self> {
         let cfg = &artifact.header.config;
         let lora_cfg = cfg.get("system_one_lora").unwrap_or(cfg);
-        let rank = lora_cfg
+        let has_explicit_rank = lora_cfg.get("rank").is_some();
+        let explicit_rank = lora_cfg
             .get("rank")
             .and_then(serde_json::Value::as_u64)
-            .unwrap_or(16) as u32;
+            .unwrap_or(16);
+        let rank = u32::try_from(explicit_rank).map_err(|_| {
+            Error::InvalidFormat("LoRA rank does not fit in u32".into())
+        })?;
         let alpha = lora_cfg
             .get("alpha")
             .and_then(serde_json::Value::as_f64)
@@ -271,16 +276,50 @@ impl LoraAdapter {
                 }
                 let a_td = artifact.descriptor(&a_name)?;
                 let b_td = artifact.descriptor(&b_name)?;
+                crate::artifact::validate_tensor_descriptor(&a_name, a_td)?;
+                crate::artifact::validate_tensor_descriptor(&b_name, b_td)?;
                 if a_td.dtype != TensorDtype::Bf16 || b_td.dtype != TensorDtype::Bf16 {
                     return Err(Error::InvalidFormat(format!("{a_name}/{b_name} must be bf16")));
                 }
-                let r = a_td.shape[0] as u32;
-                let in_dim = a_td.shape[1] as u32;
-                let out_dim = b_td.shape[1] as u32;
-                if b_td.shape[0] as u32 != r || r == 0 || r > LORA_MAX_RANK {
+                let fit_u32 = |v: usize, what: &str, td_name: &str| -> crate::Result<u32> {
+                    u32::try_from(v).map_err(|_| {
+                        Error::InvalidFormat(format!("{td_name} {what} does not fit in u32"))
+                    })
+                };
+                let r = fit_u32(a_td.shape[0], "rank", &a_name)?;
+                let in_dim = fit_u32(a_td.shape[1], "in_dim", &a_name)?;
+                let out_dim = fit_u32(b_td.shape[1], "out_dim", &b_name)?;
+                if b_td.shape[0] != r as usize || r == 0 || r > LORA_MAX_RANK {
                     return Err(Error::InvalidFormat(format!(
                         "{a_name}/{b_name} rank mismatch ({:?} vs {:?})",
                         a_td.shape, b_td.shape
+                    )));
+                }
+                if has_explicit_rank && explicit_rank != 0 && explicit_rank != u64::from(r) {
+                    return Err(Error::InvalidFormat(format!(
+                        "{a_name} rank {r} does not match configured LoRA rank {explicit_rank}"
+                    )));
+                }
+                let bf16_bytes = |rows: u32, cols: u32, td_name: &str| -> crate::Result<usize> {
+                    (rows as usize)
+                        .checked_mul(cols as usize)
+                        .and_then(|n| n.checked_mul(2))
+                        .ok_or_else(|| {
+                            Error::InvalidFormat(format!("{td_name} byte size overflows"))
+                        })
+                };
+                if a_td.length != bf16_bytes(r, in_dim, &a_name)? {
+                    return Err(Error::InvalidFormat(format!(
+                        "{a_name} holds {} bytes, expected {} for rank {r} x in_dim {in_dim}",
+                        a_td.length,
+                        bf16_bytes(r, in_dim, &a_name)?
+                    )));
+                }
+                if b_td.length != bf16_bytes(r, out_dim, &b_name)? {
+                    return Err(Error::InvalidFormat(format!(
+                        "{b_name} holds {} bytes, expected {} for rank {r} x out_dim {out_dim}",
+                        b_td.length,
+                        bf16_bytes(r, out_dim, &b_name)?
                     )));
                 }
                 Ok(Some(LoraSlot {
@@ -444,10 +483,6 @@ impl LoraAdapter {
         })
     }
 
-    #[must_use]
-    pub fn payload_bytes(&self) -> usize {
-        self.artifact.payload_buffer.length()
-    }
 }
 
 fn fingerprint_from_hex(sha_hex: &str) -> u64 {

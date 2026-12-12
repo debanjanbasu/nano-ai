@@ -59,7 +59,7 @@ kernel void topk_rows_partial(
     const uint base = group.x * TOPK_GROUP;
     for (uint i = tid; i < TOPK_GROUP; i += 256) {
         const uint id = base + i;
-        tg_keys[i] = (id < vocab) ? total_key(as_type<uint>(row[id])) : INT_MIN;
+        tg_keys[i] = (id < vocab && isfinite(row[id])) ? total_key(as_type<uint>(row[id])) : INT_MIN;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint slot = group.y * groups.x + group.x;
@@ -101,7 +101,7 @@ kernel void topk_rows_final(
     const uint candidates = min(groups * k, TOPK_FINAL_CAP);
     for (uint c = tid; c < candidates; c += 256) {
         const TopKCandidate item = partial[(row * groups + c / k) * MAX_TOP_K + c % k];
-        tg_keys[c] = (item.token_id != UINT_MAX) ? total_key(as_type<uint>(item.logit)) : INT_MIN;
+        tg_keys[c] = (item.token_id != UINT_MAX && isfinite(item.logit)) ? total_key(as_type<uint>(item.logit)) : INT_MIN;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint round = 0; round < k; ++round) {
@@ -207,14 +207,17 @@ kernel void greedy_rows_partial(
         const uint idx = base + i * 256 + tid;
         if (idx < vocab) {
             const float val = row[idx];
-            nf |= uint(!isfinite(val));
-            const int k = total_key(as_type<uint>(val));
-            if (key_better(k, idx, k1, id)) {
-                k2 = k1;
-                k1 = k;
-                id = idx;
-            } else if (k > k2) {
-                k2 = k;
+            if (!isfinite(val)) {
+                nf |= 1u;
+            } else {
+                const int k = total_key(as_type<uint>(val));
+                if (key_better(k, idx, k1, id)) {
+                    k2 = k1;
+                    k1 = k;
+                    id = idx;
+                } else if (k > k2) {
+                    k2 = k;
+                }
             }
         }
     }
@@ -226,9 +229,9 @@ kernel void greedy_rows_partial(
         for (uint s = 0; s < 8; ++s) total_nf |= shared_nf[s];
         partials[group.y * groups.x + group.x] = GreedyRowResult{
             id,
-            as_type<float>(uint(total_key(uint(k1)))),
+            id == UINT_MAX ? -INFINITY : as_type<float>(uint(total_key(uint(k1)))),
             total_nf,
-            as_type<float>(uint(total_key(uint(k2))))
+            k2 == INT_MIN ? -INFINITY : as_type<float>(uint(total_key(uint(k2))))
         };
     }
 }
@@ -253,8 +256,9 @@ kernel void greedy_rows_final(
     for (uint g = tid; g < groups; g += 256) {
         const GreedyRowResult item = partials[row * groups + g];
         nf |= item.nonfinite;
+        if (item.best_id == UINT_MAX || !isfinite(item.best_logit)) continue;
         const int ik1 = total_key(as_type<uint>(item.best_logit));
-        const int ik2 = total_key(as_type<uint>(item.second_logit));
+        const int ik2 = isfinite(item.second_logit) ? total_key(as_type<uint>(item.second_logit)) : INT_MIN;
         if (key_better(ik1, item.best_id, k1, id)) {
             k2 = max(k1, ik2);
             k1 = ik1;
@@ -271,9 +275,9 @@ kernel void greedy_rows_final(
         for (uint s = 0; s < 8; ++s) total_nf |= shared_nf[s];
         results[row] = GreedyRowResult{
             id,
-            as_type<float>(uint(total_key(uint(k1)))),
+            id == UINT_MAX ? -INFINITY : as_type<float>(uint(total_key(uint(k1)))),
             total_nf,
-            as_type<float>(uint(total_key(uint(k2))))
+            k2 == INT_MIN ? -INFINITY : as_type<float>(uint(total_key(uint(k2))))
         };
     }
 }
@@ -337,12 +341,21 @@ kernel void sample_rows(
     const device TopKCandidate *c = cands + ulong(row) * MAX_TOP_K;
     const uint kk = min(k, MAX_TOP_K);
     float probs[MAX_TOP_K];
-    const float max_logit = c[0].logit;
+    float max_logit = -INFINITY;
+    for (uint i = 0; i < kk; ++i) {
+        if (c[i].token_id != UINT_MAX && isfinite(c[i].logit)) max_logit = max(max_logit, c[i].logit);
+    }
+    if (!isfinite(max_logit)) {
+        out_ids[row] = UINT_MAX;
+        if (row == 0) feedback[0] = UINT_MAX;
+        return;
+    }
     float sum = 0.0f;
     for (uint i = 0; i < kk; ++i) {
-        const float p = exp((c[i].logit - max_logit) * inv_temp);
-        probs[i] = p;
-        sum += p;
+        const float p = (c[i].token_id != UINT_MAX && isfinite(c[i].logit))
+            ? exp((c[i].logit - max_logit) * inv_temp) : 0.0f;
+        probs[i] = isfinite(p) ? p : 0.0f;
+        sum += probs[i];
     }
     if (sum > 0.0f) {
         for (uint i = 0; i < kk; ++i) probs[i] /= sum;

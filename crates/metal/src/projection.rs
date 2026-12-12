@@ -10,7 +10,6 @@
 
 use std::sync::OnceLock;
 
-use half::f16;
 use objc2_metal::{MTLResource as _, MTLSize};
 
 use crate::Error;
@@ -180,36 +179,6 @@ impl SignedHadamard512 {
     }
 }
 
-pub fn decode_ptq1_row(packed: &[u8], output: &mut [f32]) -> crate::Result<()> {
-    const POW3: [u8; 5] = [1, 3, 9, 27, 81];
-    if output.is_empty()
-        || !output.len().is_multiple_of(PTQ1_BLOCK_ELEMENTS)
-        || packed.len() != (output.len() / PTQ1_BLOCK_ELEMENTS) * PTQ1_BLOCK_BYTES
-    {
-        return Err(Error::InvalidArgument("PTQ1_0 row size mismatch".into()));
-    }
-    for (block, values) in packed
-        .as_chunks::<PTQ1_BLOCK_BYTES>()
-        .0
-        .iter()
-        .zip(output.as_chunks_mut::<PTQ1_BLOCK_ELEMENTS>().0)
-    {
-        let scale = f16::from_bits(u16::from_le_bytes([block[26], block[27]])).to_f32();
-        for (element, value) in values.iter_mut().enumerate() {
-            let (byte, power) = if element < 80 {
-                (element % 16, element / 16)
-            } else if element < 120 {
-                (16 + (element - 80) % 8, (element - 80) / 8)
-            } else {
-                (24 + (element - 120) % 2, (element - 120) / 2)
-            };
-            let q = block[byte].wrapping_mul(POW3[power]);
-            let trit = f32::from((u16::from(q) * 3) >> 8) - 1.0;
-            *value = trit * scale;
-        }
-    }
-    Ok(())
-}
 
 pub struct ProjectionKernels {
     int8_vec1: Pipeline,
@@ -539,30 +508,6 @@ impl ProjectionKernels {
         }
     }
 
-    pub fn matmul_at(
-        &self,
-        batch: &mut CommandBatch,
-        matrix: AnyMatrix<'_>,
-        input: &MetalBuffer,
-        input_offset: usize,
-        output: &MetalBuffer,
-        tokens: u32,
-    ) -> crate::Result<()> {
-        match matrix {
-            AnyMatrix::Int4(m) => {
-                self.int4_matmul_at(batch, m, input, input_offset, output, tokens)
-            }
-            AnyMatrix::Int3(m) => {
-                self.int3_matmul_at(batch, m, input, input_offset, output, tokens)
-            }
-            AnyMatrix::Ptq1(m) => {
-                self.ptq1_matmul_at(batch, m, input, input_offset, output, tokens)
-            }
-            AnyMatrix::Int8(_) | AnyMatrix::Bf16(_) => {
-                self.matmul(batch, matrix, input, output, tokens)
-            }
-        }
-    }
 
     /// Small-batch (`tokens <= 2`) projection of up to three INT4 matrices (rows multiple of 4)
     /// sharing `input`, each written to `(output, byte offset)`.

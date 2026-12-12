@@ -1,6 +1,7 @@
 //! Interactive CLI commands (`chat`, `systemone`, `embed`) and streaming terminal renderer for
 //! **`Yowie-2B`**.
 
+use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::PathBuf;
 
@@ -13,21 +14,21 @@ use syntect::parsing::SyntaxSet;
 use syntect::util::as_24_bit_terminal_escaped;
 use termimad::MadSkin;
 
-use super::{DEFAULT_CHAT_MAX_TOKENS, DEFAULT_MODEL_PATH};
+use super::DEFAULT_MODEL_PATH;
 
 /// Print the CLI usage banner.
 pub fn usage() {
     eprintln!("Usage: nano-ai <command> [options]");
     eprintln!();
     eprintln!("Commands:");
-    eprintln!("  chat [--model PATH] [--image PATH] [--max-tokens N] [--json] <prompt>");
+    eprintln!("  chat [--model PATH] [--image PATH] [--json] <prompt>");
     eprintln!("  systemone [--model PATH] [--image PATH] <request-json-or-@file>");
     eprintln!("  embed [--model PATH] [--image PATH] <text>");
     eprintln!("  serve [--model PATH] [--host 127.0.0.1] [--port 8080]");
     eprintln!(
         "  convert --src <hf-dir> [--out PATH] [--prequant FILE] [--lt2 FILE] [--aux FILE] [--s1-lora DIR]"
     );
-    eprintln!("  bench [--model PATH] [--max-tokens 96]");
+    eprintln!("  bench [--model PATH]");
 }
 
 /// Fetch the value following a flag, advancing `idx` past both; error if the value is missing.
@@ -105,9 +106,9 @@ fn replace_boxed(input: &str, is_tty: bool) -> String {
             let rendered = unicodeit::replace(inner);
             if is_tty {
                 let badge = Style::new().bold().bright().green().for_stdout();
-                out.push_str(&format!("【 {} 】", badge.apply_to(rendered)));
+                let _ = write!(out, "【 {} 】", badge.apply_to(rendered));
             } else {
-                out.push_str(&format!("[ {rendered} ]"));
+                let _ = write!(out, "[ {rendered} ]");
             }
             rest = after.get(end_idx + 1..).unwrap_or_default();
         } else {
@@ -189,7 +190,7 @@ impl TerminalStreamer {
         }
     }
 
-    fn take_error(&mut self) -> Option<std::io::Error> {
+    const fn take_error(&mut self) -> Option<std::io::Error> {
         self.write_error.take()
     }
 
@@ -293,7 +294,6 @@ impl TerminalStreamer {
 pub async fn run_chat(args: &[String]) -> nano_engine::Result<()> {
     let mut model_path = PathBuf::from(DEFAULT_MODEL_PATH);
     let mut image_path: Option<PathBuf> = None;
-    let mut max_tokens = DEFAULT_CHAT_MAX_TOKENS;
     let mut json_out = false;
     let mut prompt_parts: Vec<String> = Vec::new();
 
@@ -302,7 +302,6 @@ pub async fn run_chat(args: &[String]) -> nano_engine::Result<()> {
         match args[i].as_str() {
             "--model" => model_path = PathBuf::from(flag_value(args, &mut i, "--model")?),
             "--image" => image_path = Some(PathBuf::from(flag_value(args, &mut i, "--image")?)),
-            "--max-tokens" => max_tokens = flag_value_parse(args, &mut i, "--max-tokens")?,
             "--json" => {
                 json_out = true;
                 i += 1;
@@ -341,21 +340,24 @@ pub async fn run_chat(args: &[String]) -> nano_engine::Result<()> {
             let write_error = std::cell::RefCell::new(None::<std::io::Error>);
 
             let on_piece = |piece: &str| {
-                if let Some(streamer) = rich.as_mut() {
-                    streamer.push(piece);
-                } else if !json_out && write_error.borrow().is_none() {
-                    if let Err(e) = write!(stdout, "{piece}").and_then(|()| stdout.flush()) {
-                        *write_error.borrow_mut() = Some(e);
+                let write_idle = write_error.borrow().is_none();
+                match rich.as_mut() {
+                    Some(streamer) => streamer.push(piece),
+                    None if !json_out && write_idle => {
+                        if let Err(e) = write!(stdout, "{piece}").and_then(|()| stdout.flush()) {
+                            *write_error.borrow_mut() = Some(e);
+                        }
                     }
+                    None => {}
                 }
             };
             let report = if let Some(bytes) = img_bytes.as_deref() {
                 engine
-                    .generate_multimodal_streaming(bytes, &prompt, max_tokens, params, on_piece)?
+                    .generate_multimodal_streaming(bytes, &prompt, params, on_piece)?
             } else {
                 let formatted = NanoEngine::format_chat_prompt(&prompt);
                 let ids = engine.encode_text(&formatted)?;
-                engine.generate_ids_streaming(&ids, max_tokens, params, on_piece)?
+                engine.generate_ids_streaming(&ids, params, on_piece)?
             };
             if let Some(streamer) = rich.as_mut() {
                 streamer.finish();

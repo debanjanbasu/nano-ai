@@ -4,8 +4,12 @@
 //! generated history with longest-first `n = 10..=2` suffix matching plus adaptive draft horizon
 //! `k in [2..=6]`, verified in a single parallel forward pass by `Yowie-2B`.
 
-/// Detect a degenerate verbatim repeat loop (`period in 2..=32` repeated >= 3x) at the tail of
-/// `history`, returning `(period, cycles)` so DRY-C breaks loops proportionally to loop length.
+/// Detect a degenerate verbatim repeat loop at the tail of `history`.
+///
+/// A `period in 2..=32` repeated >= 3x returns `(period, cycles)` so DRY-C
+/// breaks loops proportionally to loop length. `cycles` is capped at 16:
+/// callers only use capped excess above their thresholds, so counting further
+/// would be wasted work on very long loops.
 #[must_use]
 pub fn detect_degenerate_cycle(history: &[u32]) -> Option<(usize, usize)> {
     let n = history.len();
@@ -18,7 +22,7 @@ pub fn detect_degenerate_cycle(history: &[u32]) -> Option<(usize, usize)> {
         let c = &history[n - 3 * period..n - 2 * period];
         if a == b && b == c {
             let mut cycles = 3_usize;
-            while n >= period * (cycles + 1)
+            while cycles < 16 && n >= period * (cycles + 1)
                 && &history[n - period * (cycles + 1)..n - period * cycles] == a
             {
                 cycles += 1;

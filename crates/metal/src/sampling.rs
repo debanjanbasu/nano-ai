@@ -19,6 +19,8 @@ pub struct TopKCandidate {
 }
 
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable, PartialEq)]
+    /// `best_id == u32::MAX` iff every logit in the row was non-finite; callers must
+    /// treat that sentinel (and any `nonfinite != 0` row) as an error, never a token.
 #[repr(C)]
 pub struct GreedyRowResult {
     pub best_id: u32,

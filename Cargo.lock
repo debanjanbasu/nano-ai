@@ -722,7 +722,6 @@ dependencies = [
  "block2",
  "bytemuck",
  "dispatch2",
- "half",
  "objc2",
  "objc2-core-foundation",
  "objc2-foundation",

@@ -992,27 +992,72 @@ fn encode_payload(header: &mut ArtifactHeader, mut canonical: Vec<u8>, level: i3
     Ok(stream)
 }
 
+/// Monotonic suffix so writers never share (or follow a symlink at) a temp file.
+static TMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+/// Create a uniquely-named temp sibling of `path` with `create_new` (never follows
+/// a pre-planted symlink), retrying with the next counter value on collision.
+fn create_tmp_file(path: &Path) -> std::io::Result<(File, std::path::PathBuf)> {
+    loop {
+        let tmp_path = path.with_extension(format!(
+            "tmp.{}.{}",
+            std::process::id(),
+            TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(file) => return Ok((file, tmp_path)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Best-effort fsync of `path`'s parent directory so a rename into it is durable.
+fn sync_parent_dir(path: &Path) {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+        && let Ok(dir) = File::open(parent)
+    {
+        let _ = dir.sync_all();
+    }
+}
+
 /// Atomically write `magic`, `header` and the stored payload `body` to `path`; returns the file size.
+/// The temp file is fsynced before the rename and the parent directory after it, so a
+/// crash can never leave a truncated artifact at `path`.
 fn write_artifact(path: &Path, magic: [u8; 8], header: &ArtifactHeader, body: &[u8]) -> crate::Result<usize> {
+    validate_writer_header(header)?;
     let header_bytes = serde_json::to_vec(header)?;
     let payload_start = (16 + header_bytes.len()).div_ceil(METAL_PAGE) * METAL_PAGE;
-    let tmp_path = path.with_extension(format!("tmp.{}", std::process::id()));
+    let (mut out, tmp_path) = create_tmp_file(path)?;
     let written = (|| -> crate::Result<()> {
-        let mut out = std::io::BufWriter::new(File::create(&tmp_path)?);
         out.write_all(&magic)?;
         out.write_all(&(header_bytes.len() as u64).to_le_bytes())?;
         out.write_all(&header_bytes)?;
         out.write_all(&vec![b' '; payload_start - 16 - header_bytes.len()])?;
         out.write_all(body)?;
         out.flush()?;
+        out.sync_all()?;
         Ok(())
     })();
+    drop(out);
     if let Err(e) = written {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(e);
     }
-    std::fs::rename(&tmp_path, path)?;
-    Ok(payload_start + body.len())
+    match std::fs::rename(&tmp_path, path) {
+        Ok(()) => {
+            sync_parent_dir(path);
+            Ok(payload_start + body.len())
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            Err(e.into())
+        }
+    }
 }
 
 /// Read magic, JSON header and payload start (16-KiB aligned) from an artifact file mapping.
@@ -1145,10 +1190,107 @@ fn expected_tensor_bytes(desc: &TensorDescriptor) -> Option<(usize, usize)> {
     }
 }
 
+/// Validate one descriptor's internal consistency.
+///
+/// Non-zero shape dimensions and `length`/`aux_length` matching the byte sizes
+/// implied by its dtype and shape (see `expected_tensor_bytes`). Called for every
+/// tensor at artifact open and at write time, so a corrupt or mismatched
+/// descriptor never reaches GPU dispatch.
+pub fn validate_tensor_descriptor(name: &str, desc: &TensorDescriptor) -> crate::Result<()> {
+    if desc.shape.contains(&0) {
+        return Err(Error::InvalidFormat(format!(
+            "tensor {name} has a zero-sized dimension"
+        )));
+    }
+    let (expected_len, expected_aux) = expected_tensor_bytes(desc).ok_or_else(|| {
+        Error::InvalidFormat(format!("tensor {name} size overflows usize"))
+    })?;
+    if desc.length != expected_len {
+        return Err(Error::InvalidFormat(format!(
+            "tensor {name} length {} does not match {:?} shape {:?} (expected {expected_len})",
+            desc.length, desc.dtype, desc.shape
+        )));
+    }
+    if desc.aux_length != expected_aux {
+        return Err(Error::InvalidFormat(format!(
+            "tensor {name} aux length {} does not match {:?} shape {:?} (expected {expected_aux})",
+            desc.aux_length, desc.dtype, desc.shape
+        )));
+    }
+    Ok(())
+}
+
+/// Validate `desc` against the shape the model geometry requires for `name`, plus
+/// the internal consistency checks of [`validate_tensor_descriptor`].
+pub fn validate_tensor_shape(
+    name: &str,
+    desc: &TensorDescriptor,
+    expected: [usize; 2],
+) -> crate::Result<()> {
+    validate_tensor_descriptor(name, desc)?;
+    if desc.shape != expected {
+        return Err(Error::InvalidFormat(format!(
+            "tensor {name} shape {:?} does not match expected model shape {expected:?}",
+            desc.shape
+        )));
+    }
+    Ok(())
+}
+
+/// Validate every `(name, expected_shape)` pair against a header's tensor table.
+///
+/// Entries not listed are not shape-checked (they still get the open-time bounds
+/// checks); a listed name missing from the header is an error.
+pub fn validate_expected_shapes(
+    header: &ArtifactHeader,
+    expected: &[(&str, [usize; 2])],
+) -> crate::Result<()> {
+    for &(name, shape) in expected {
+        let desc = header
+            .tensors
+            .get(name)
+            .ok_or_else(|| Error::InvalidFormat(format!("missing tensor {name:?}")))?;
+        validate_tensor_shape(name, desc, shape)?;
+    }
+    Ok(())
+}
+
+/// Writer-time validation: every tensor/region descriptor must agree with its
+/// dtype/shape-implied byte sizes (aux included) and lie inside its payload, so a
+/// mismatched aux can never be persisted as a silently "successful" artifact.
+fn validate_writer_header(header: &ArtifactHeader) -> crate::Result<()> {
+    if !header.tensors.is_empty() {
+        let payload_len = usize::try_from(header.payload_length).map_err(|_| {
+            Error::InvalidFormat("payload length does not fit in usize".into())
+        })?;
+        validate_tensor_bounds(header, payload_len)?;
+    }
+    for region in header.regions.values() {
+        let payload_len = usize::try_from(region.payload_length).map_err(|_| {
+            Error::InvalidFormat("region payload length does not fit in usize".into())
+        })?;
+        for (name, desc) in &region.tensors {
+            validate_tensor_descriptor(name, desc)?;
+            let out_of_bounds = |offset: usize, length: usize| {
+                offset.checked_add(length).is_none_or(|end| end > payload_len)
+            };
+            if out_of_bounds(desc.offset, desc.length)
+                || (desc.aux_length > 0 && out_of_bounds(desc.aux_offset, desc.aux_length))
+            {
+                return Err(Error::InvalidFormat(format!(
+                    "tensor {name} out of payload bounds"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Check every tensor's primary and aux byte ranges against the payload length, and verify
 /// each tensor's `length`/`aux_length` match the byte sizes implied by its dtype and shape.
 fn validate_tensor_bounds(header: &ArtifactHeader, payload_len: usize) -> crate::Result<()> {
     for (name, desc) in &header.tensors {
+        validate_tensor_descriptor(name, desc)?;
         let out_of_bounds = |offset: usize, length: usize| {
             offset.checked_add(length).is_none_or(|end| end > payload_len)
         };
@@ -1283,6 +1425,7 @@ impl MappedArtifact {
     /// Resolve a matrix tensor once, for hot paths that must not look names up.
     pub fn matrix_handle(&self, name: &str) -> crate::Result<MatrixHandle> {
         let d = self.descriptor(name)?;
+        validate_tensor_descriptor(name, d)?;
         let format = match d.dtype {
             TensorDtype::Int4G64 => MatrixFormat::Int4,
             TensorDtype::Int3G64 => MatrixFormat::Int3,
@@ -1295,12 +1438,18 @@ impl MappedArtifact {
                 )));
             }
         };
+        let rows = u32::try_from(d.shape[0]).map_err(|_| {
+            Error::InvalidFormat(format!("tensor {name} rows do not fit in u32"))
+        })?;
+        let columns = u32::try_from(d.shape[1]).map_err(|_| {
+            Error::InvalidFormat(format!("tensor {name} columns do not fit in u32"))
+        })?;
         Ok(MatrixHandle {
             format,
             offset: d.offset,
             aux_offset: d.aux_offset,
-            rows: d.shape[0] as u32,
-            columns: d.shape[1] as u32,
+            rows,
+            columns,
             rotated: d.rotated,
         })
     }
@@ -1496,7 +1645,11 @@ impl MappedArtifact {
         if d.dtype != TensorDtype::F32 {
             return Err(Error::InvalidFormat(format!("tensor {name} is not F32")));
         }
-        Ok((&self.payload_buffer, d.offset, d.shape[0] * d.shape[1]))
+        validate_tensor_descriptor(name, d)?;
+        let elements = d.shape[0].checked_mul(d.shape[1]).ok_or_else(|| {
+            Error::InvalidFormat(format!("tensor {name} shape product overflows"))
+        })?;
+        Ok((&self.payload_buffer, d.offset, elements))
     }
 
 }
@@ -1557,6 +1710,10 @@ pub fn write_yowie_artifact(
             tokenizer_length: 0,
             regions: BTreeMap::new(),
         };
+        let payload_len_usize = usize::try_from(payload_len).map_err(|_| {
+            Error::InvalidFormat("region payload length does not fit in usize".into())
+        })?;
+        validate_tensor_bounds(&temp_hdr, payload_len_usize)?;
         let stored = if zstd_level > 0 {
             encode_payload(&mut temp_hdr, reg.payload, zstd_level)?
         } else {

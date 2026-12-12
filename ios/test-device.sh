@@ -22,5 +22,4 @@ xcrun devicectl device copy to --device "$UDID" --domain-type appDataContainer \
 echo "== Headless benchmark =="
 xcrun devicectl device process launch --device "$UDID" --console --terminate-existing \
     com.debanjanbasu.nanoai \
-    --prompt 'Write a concise Rust function `fn binary_search<T: Ord>(s: &[T], target: &T) -> Option<usize>`.' \
-    --max-tokens 96
+    --prompt 'Write a concise Rust function `fn binary_search<T: Ord>(s: &[T], target: &T) -> Option<usize>`.'

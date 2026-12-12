@@ -11,7 +11,6 @@ use nano_engine::sampler::SamplingParams;
 use nano_metal::memory::{budget, usage};
 
 const YOWIE_FILE: &str = "yowie-2b.bin";
-const IOS_DEFAULT_MAX_TOKENS: usize = 32_768;
 
 type Slot = Option<(String, Box<NanoEngine>)>;
 type Job = Box<dyn FnOnce(&mut Slot) + Send>;
@@ -81,7 +80,6 @@ fn run(
     model_dir: &str,
     prompt: &str,
     image: Option<&str>,
-    max_tokens: usize,
 ) -> nano_engine::Result<serde_json::Value> {
     let start = Instant::now();
     let engine = engine(slot, model_dir)?;
@@ -92,11 +90,11 @@ fn run(
     let params = SamplingParams::default();
     let report = if let Some(img_rel) = image {
         let bytes = std::fs::read(Path::new(model_dir).join(img_rel))?;
-        engine.generate_multimodal(&bytes, prompt, max_tokens, params)?
+        engine.generate_multimodal(&bytes, prompt, params)?
     } else {
         let formatted = NanoEngine::format_chat_prompt(prompt);
         let ids = engine.encode_text(&formatted)?;
-        engine.generate_ids(&ids, max_tokens, params)?
+        engine.generate_ids(&ids, params)?
     };
     let after = memory();
     Ok(serde_json::json!({
@@ -128,7 +126,6 @@ pub unsafe extern "C" fn nano_ai_run(
     model_dir: *const c_char,
     prompt: *const c_char,
     image_path: *const c_char,
-    max_tokens: u32,
 ) -> *mut c_char {
     // SAFETY: caller passes NUL-terminated C strings (`image_path` may be null).
     let (dir, prompt, image) = unsafe {
@@ -140,17 +137,7 @@ pub unsafe extern "C" fn nano_ai_run(
         )
     };
     let json = on_engine_thread(move |slot| {
-        run(
-            slot,
-            &dir,
-            &prompt,
-            image.as_deref(),
-            if max_tokens == 0 {
-                IOS_DEFAULT_MAX_TOKENS
-            } else {
-                max_tokens as usize
-            },
-        )
+        run(slot, &dir, &prompt, image.as_deref())
         .unwrap_or_else(|e| serde_json::json!({ "error": e.to_string(), "memory": memory() }))
     })
     .unwrap_or_else(|| serde_json::json!({ "error": "engine thread stopped" }));

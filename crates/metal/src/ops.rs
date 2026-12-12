@@ -93,7 +93,6 @@ pub struct NanoOps {
     add: Pipeline,
     add_rms: Pipeline,
     add_rms_fwht512: Pipeline,
-    add_rms_tap: Pipeline,
     swiglu: Pipeline,
     conv_l2_decay: Pipeline,
     gdn_rows_4_f16: Pipeline,
@@ -144,7 +143,6 @@ impl NanoOps {
             add: make("mc_add")?,
             add_rms: make("mc_add_rms")?,
             add_rms_fwht512: make("mc_add_rms_fwht512")?,
-            add_rms_tap: make("mc_add_rms_tap")?,
             swiglu: make("mc_swiglu")?,
             conv_l2_decay: make("mc_conv_l2_decay")?,
             gdn_rows_4_f16: make("mc_gdn_rows_4_f16")?,
@@ -312,36 +310,6 @@ impl NanoOps {
         batch.record_dispatch();
     }
 
-    pub fn residual_add_rms_tap(
-        &self,
-        batch: &mut CommandBatch,
-        hidden: &MetalBuffer,
-        branch: &MetalBuffer,
-        weights: &MetalBuffer,
-        weight_offset: usize,
-        sum_out: &MetalBuffer,
-        normalized: &MetalBuffer,
-        taps: &MetalBuffer,
-        tap_slot: Option<u32>,
-        dimension: u32,
-        rows: u32,
-        epsilon: f32,
-    ) {
-        let slot = tap_slot.unwrap_or(u32::MAX);
-        let enc = batch.encoder();
-        enc.set_pipeline(&self.add_rms_tap);
-        bind(enc, hidden, 0, 0);
-        bind(enc, branch, 0, 1);
-        bind(enc, weights, weight_offset, 2);
-        bind(enc, sum_out, 0, 3);
-        bind(enc, normalized, 0, 4);
-        bind(enc, taps, 0, 5);
-        set_val(enc, &dimension, 6);
-        set_val(enc, &epsilon, 7);
-        set_val(enc, &slot, 8);
-        dispatch_1d(enc, rows as usize, 128);
-        batch.record_dispatch();
-    }
 
     pub fn swiglu(
         &self,

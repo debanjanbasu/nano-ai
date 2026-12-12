@@ -111,11 +111,21 @@ impl Sampler {
         if candidates.is_empty() {
             return Vec::new();
         }
-        if self.is_greedy() {
-            return vec![(candidates[0].token_id, 1.0)];
+        // Non-finite logits (incl. the GPU `u32::MAX`/`-inf` sentinel) never compete:
+        // filter them before building probs, since this API is infallible.
+        let finite: Vec<TopKCandidate> = candidates
+            .iter()
+            .filter(|c| c.token_id != u32::MAX && c.logit.is_finite())
+            .copied()
+            .collect();
+        if finite.is_empty() {
+            return Vec::new();
         }
-        let k = self.active_top_k().min(candidates.len()).max(1);
-        let slice = &candidates[..k];
+        if self.is_greedy() {
+            return vec![(finite[0].token_id, 1.0)];
+        }
+        let k = self.active_top_k().min(finite.len()).max(1);
+        let slice = &finite[..k];
         let inv_temp = 1.0 / self.params.temperature.max(1e-5);
         let max_logit = slice[0].logit;
         let mut probs: Vec<(u32, f32)> = slice
@@ -123,10 +133,12 @@ impl Sampler {
             .map(|c| (c.token_id, ((c.logit - max_logit) * inv_temp).exp()))
             .collect();
         let sum: f32 = probs.iter().map(|p| p.1).sum();
-        if sum > 0.0 {
+        if sum.is_finite() && sum > 0.0 {
             for p in &mut probs {
                 p.1 /= sum;
             }
+        } else if !sum.is_finite() {
+            return Vec::new();
         }
         let min_prob = probs[0].1 * self.params.min_p;
         let mut cum = 0.0_f32;
@@ -144,18 +156,25 @@ impl Sampler {
                 p.1 /= cum;
             }
         }
+        probs.retain(|&(_, pr)| pr.is_finite());
         probs
     }
 
     fn sample_from_dist(&mut self, dist: &[(u32, f32)]) -> SamplingResult {
-        if dist.is_empty() {
+        // Non-finite probs are dropped; never fall through to a non-finite last entry.
+        let finite: Vec<(u32, f32)> = dist
+            .iter()
+            .copied()
+            .filter(|&(_, pr)| pr.is_finite())
+            .collect();
+        if finite.is_empty() {
             return SamplingResult {
                 token_id: 0,
                 is_eos: true,
             };
         }
-        if dist.len() == 1 {
-            let id = dist[0].0;
+        if finite.len() == 1 {
+            let id = finite[0].0;
             return SamplingResult {
                 token_id: id,
                 is_eos: self.is_eos(id),
@@ -163,9 +182,9 @@ impl Sampler {
         }
         let r = self.next_f32();
         let mut acc = 0.0_f32;
-        // Fall back to the last token: f32 rounding can make the cumulative sum end below 1.
-        let mut chosen = dist[dist.len() - 1].0;
-        for &(id, pr) in dist {
+        // Fall back to the last finite token: f32 rounding can make the cumulative sum end below 1.
+        let mut chosen = finite[finite.len() - 1].0;
+        for &(id, pr) in &finite {
             acc += pr;
             if r <= acc {
                 chosen = id;
@@ -186,7 +205,16 @@ impl Sampler {
             };
         }
         if self.is_greedy() {
-            let best = candidates[0].token_id;
+            let Some(best) = candidates
+                .iter()
+                .find(|c| c.token_id != u32::MAX && c.logit.is_finite())
+                .map(|c| c.token_id)
+            else {
+                return SamplingResult {
+                    token_id: 0,
+                    is_eos: true,
+                };
+            };
             return SamplingResult {
                 token_id: best,
                 is_eos: self.is_eos(best),
@@ -227,7 +255,19 @@ impl Sampler {
             );
         }
         if self.is_greedy() {
-            let best = target_candidates[0].token_id;
+            let Some(best) = target_candidates
+                .iter()
+                .find(|c| c.token_id != u32::MAX && c.logit.is_finite())
+                .map(|c| c.token_id)
+            else {
+                return (
+                    false,
+                    SamplingResult {
+                        token_id: 0,
+                        is_eos: true,
+                    },
+                );
+            };
             return (
                 best == draft_tok,
                 SamplingResult {

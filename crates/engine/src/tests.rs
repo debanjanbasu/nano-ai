@@ -479,25 +479,68 @@ fn tampered_tensor_length_and_payload_sha256_reject_artifact_open() {
         },
     );
 
-    // 1. Tampered `length` (dtype/shape-derived byte size no longer matches) must fail open.
+    // 0. The writer must refuse to persist a descriptor whose length disagrees with
+    // its dtype/shape-derived size.
     let mut bad_tensors = tensors.clone();
-    let bad = bad_tensors.get_mut("t3").unwrap();
-    bad.length += 1;
+    bad_tensors.get_mut("t3").unwrap().length += 1;
+    assert!(
+        write_yowie_artifact(
+            &tmp,
+            serde_json::json!({"architecture": "yowie-2b"}),
+            &[],
+            vec![RegionInput {
+                name: "lm".into(),
+                tensors: bad_tensors,
+                payload: payload.clone(),
+            }],
+            0,
+        )
+        .is_err(),
+        "writer must reject tampered tensor length"
+    );
+
+    // 1. Tampered `length` on disk must fail open: write a good artifact, then patch
+    // the `t3` descriptor's length digits in the header (same width, header stays valid).
     write_yowie_artifact(
         &tmp,
         serde_json::json!({"architecture": "yowie-2b"}),
         &[],
         vec![RegionInput {
             name: "lm".into(),
-            tensors: bad_tensors,
+            tensors: tensors.clone(),
             payload: payload.clone(),
         }],
         0,
     )
     .unwrap();
-    let err = match MappedArtifact::open_region(&ctx, &tmp, PRGRN_MAGIC, "lm") {
-        Err(e) => e,
-        Ok(_) => panic!("tampered tensor length must fail open"),
+    let mut file_bytes = std::fs::read(&tmp).unwrap();
+    let needle = b"\"t3\"";
+    let t3_at = file_bytes
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .expect("t3 descriptor in header");
+    let key = b"\"length\":";
+    let len_at = t3_at
+        + file_bytes[t3_at..]
+            .windows(key.len())
+            .position(|w| w == key)
+            .expect("t3 length field");
+    let digits_at = len_at + key.len();
+    let digits_end = digits_at
+        + file_bytes[digits_at..]
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+    let value: usize = std::str::from_utf8(&file_bytes[digits_at..digits_end])
+        .unwrap()
+        .parse()
+        .unwrap();
+    let bumped = (value + 1).to_string();
+    assert_eq!(bumped.len(), digits_end - digits_at, "same-width header patch");
+    file_bytes[digits_at..digits_end].copy_from_slice(bumped.as_bytes());
+    std::fs::write(&tmp, &file_bytes).unwrap();
+    let Err(err) = MappedArtifact::open_region(&ctx, &tmp, PRGRN_MAGIC, "lm") else {
+        panic!("tampered tensor length must fail open");
     };
     assert!(
         err.to_string().contains("t3"),
@@ -522,9 +565,8 @@ fn tampered_tensor_length_and_payload_sha256_reject_artifact_open() {
     let last = file_bytes.len() - 1; // final byte of the single region's padded payload
     file_bytes[last] ^= 0xff;
     std::fs::write(&tmp, &file_bytes).unwrap();
-    let err = match MappedArtifact::open_region(&ctx, &tmp, PRGRN_MAGIC, "lm") {
-        Err(e) => e,
-        Ok(_) => panic!("tampered payload must fail open"),
+    let Err(err) = MappedArtifact::open_region(&ctx, &tmp, PRGRN_MAGIC, "lm") else {
+        panic!("tampered payload must fail open");
     };
     assert!(
         err.to_string().contains("sha256 mismatch"),
@@ -577,9 +619,8 @@ fn corrupt_aux_region_rejected_by_open_aux_region() {
     let last = file_bytes.len() - 1;
     file_bytes[last] ^= 0xff;
     std::fs::write(&tmp, &file_bytes).unwrap();
-    let err = match crate::lora::LoraAdapter::open_aux_region(&ctx, &tmp) {
-        Err(e) => e,
-        Ok(_) => panic!("corrupt aux region must fail open"),
+    let Err(err) = crate::lora::LoraAdapter::open_aux_region(&ctx, &tmp) else {
+        panic!("corrupt aux region must fail open");
     };
     assert!(
         err.to_string().contains("sha256 mismatch"),
@@ -963,9 +1004,11 @@ fn synthetic_yowie_engine_prefill_decode_score_and_async_handle() {
     let prompt: Vec<u32> = (10..26).collect();
     let scores = engine.score_tokens(&prompt).unwrap();
     assert_eq!(scores.len(), prompt.len());
-    let rep = engine.generate_ids(&prompt, 6, SamplingParams::greedy()).unwrap();
-    assert_eq!(rep.generated_tokens, 6);
-    assert_eq!(rep.token_ids[0], scores.last().unwrap().top);
+    let top_token = scores.last().unwrap().top;
+    let mut eos_params = SamplingParams::greedy();
+    eos_params.eos_tokens = vec![top_token];
+    let rep = engine.generate_ids(&prompt, eos_params).unwrap();
+    assert_eq!(rep.token_ids.last(), Some(&top_token), "generation must end by EOS, not a token count");
 
     // Verify KV format switch resizes buffers cleanly.
     engine.set_kv_format(KvFormat::Q8);
@@ -985,11 +1028,13 @@ fn synthetic_yowie_engine_prefill_decode_score_and_async_handle() {
         let st = handle.status().await.unwrap();
         assert!(!st.vision_loaded);
         assert_eq!(st.max_context_tokens, crate::model::MAX_CONTEXT_TOKENS);
+        let mut handle_params = SamplingParams::greedy();
+        handle_params.eos_tokens = vec![top_token];
         let r = handle
-            .generate_ids(prompt, 4, SamplingParams::default(), None)
+            .generate_ids(prompt, handle_params, None)
             .await
             .unwrap();
-        assert_eq!(r.generated_tokens, 4);
+        assert_eq!(r.token_ids.last(), Some(&top_token), "generation must end by EOS, not a token count");
     });
 
     // Verify 1M-context NVMe QSA overflow inside full 24-layer NanoEngine when prompt exceeds hot_kv_capacity!
@@ -999,11 +1044,12 @@ fn synthetic_yowie_engine_prefill_decode_score_and_async_handle() {
     let mut nvme_eng = NanoEngine::open_with_profile(&path, nvme_prof).unwrap();
     assert!(!nvme_eng.nvme_spilled());
     let long_prompt: Vec<u32> = (0..192_u32).map(|i| 10 + (i % 50)).collect();
-    let nvme_rep = nvme_eng
-        .generate_ids(&long_prompt, 8, SamplingParams::default())
-        .unwrap();
+    let nvme_top = nvme_eng.score_tokens(&long_prompt).unwrap().last().unwrap().top;
+    let mut nvme_params = SamplingParams::greedy();
+    nvme_params.eos_tokens = vec![nvme_top];
+    let nvme_rep = nvme_eng.generate_ids(&long_prompt, nvme_params).unwrap();
     assert!(nvme_eng.nvme_spilled(), "prompt exceeding hot_kv_capacity must spill cold KV pages to NVMe");
-    assert_eq!(nvme_rep.generated_tokens, 8);
+    assert_eq!(nvme_rep.token_ids.last(), Some(&nvme_top), "generation must end by EOS, not a token count");
 
     // Verify fused single-allocation `unshuffle4_and_untranspose_2d` matches reference bit-for-bit.
     for (rows, cols) in [(64_usize, 128_usize), (137, 251), (256, 512)] {

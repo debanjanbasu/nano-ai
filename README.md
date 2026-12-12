@@ -13,7 +13,7 @@ Targets macOS / iOS 27.2+ (Xcode 27.2+ SDKs), Metal 4 (`MSL 4.1`), Swift 6, and 
      - **Optional Region `"aux"` (lazy-loaded when bundled):** Swappable BF16 System One `LoRA` adapter and auxiliary heads when needed; by default System One uses zero-overhead single-pass native `lm_head` logit readout (`0` output tokens, order-invariant across options).
 
 2. **Zero-Knob Defaults: Maximum Thinking & 1,048,576-Token (1M) Context**
-   - **Always-On Maximum Thinking (`DEFAULT_CHAT_MAX_TOKENS = 32,768`):** Native `<think>...</think>` reasoning runs uninterrupted on all devices, paired with DRY-C verbatim-loop detection and boundary-aligned `</think>` closing when thinking spirals or finite token budgets are reached.
+   - **Always-On Maximum Thinking (no token budget):** Native `<think>...</think>` reasoning runs uninterrupted until EOS on all devices, paired with DRY-C verbatim-loop detection and boundary-aligned `</think>` closing when thinking spirals. Generation always runs to the full 1M context ceiling; there is no user-facing token cap anywhere.
    - **Full 1M Context via NVMe QSA Overflow:** Canvas 3D M-RoPE + Dynamic YaRN scaling + Hadamard-256 rotated Q4/Q8/F16 hot KV cache in unified RAM (`32K` hot on Mac, `4K` hot on 4 GB iPhone) spilling older 64-token pages to NVMe via `MTLIOCommandQueue` + `F_NOCACHE` with RAM-resident INT8 page centroids for top-K sparse DMA retrieval up to **`1,048,576` tokens**.
    - **Native MTP Speculative Decoding:** Lossless Leviathan rejection sampling verifying 2 chained MTP drafts (`T = 3` fused `int4_mv_3`, `int4_mv3_3`, `int4_mv_gdn_3`, `int4_mv_swiglu_3` kernels, with `int4_mv_4` ready for 4-row batches and fused K/V-only MTP prefill), seamlessly falling back to adaptive N-gram speculation during spilled long contexts.
 
@@ -31,7 +31,7 @@ Targets macOS / iOS 27.2+ (Xcode 27.2+ SDKs), Metal 4 (`MSL 4.1`), Swift 6, and 
 | **Apple M2 (16 GB)** | `1,499 tok/s` | `104.2 tok/s` plain / `109.6 tok/s` Rust | ~1.30 GiB | `0 MiB` (`vision_loaded: false`) | Enabled |
 | **iPhone SE 3 (A15, 4 GB)** | `337.6 tok/s` | **`44.4 tok/s`** (`59/71` MTP accepted) | `1,269 MiB` / **`1,343 MiB`** | `0 MiB` (`vision_loaded: false`) | Enabled |
 
-### Quality Benchmarks (`scripts/bench.py`, `--max-tokens 2048`, Zstd-22 AWQ+GPTQ `1,108.43 MiB`)
+### Quality Benchmarks (`scripts/bench.py`, Zstd-22 AWQ+GPTQ `1,108.43 MiB`)
 
 | Benchmark | `Yowie-2B` (`1,108.43 MiB`) |
 | --- | --- |
@@ -89,7 +89,7 @@ cargo build --release -p nano-ai --offline
 ./target/release/nano-ai serve --port 8080
 
 # Built-in hardware benchmark
-./target/release/nano-ai bench --max-tokens 256
+./target/release/nano-ai bench
 
 # Full quality benchmark suite
 uv run --with datasets python3 scripts/bench.py --model models/yowie-2b/yowie-2b.bin
