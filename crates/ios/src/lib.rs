@@ -138,7 +138,7 @@ pub unsafe extern "C" fn nano_ai_run(
     };
     let json = on_engine_thread(move |slot| {
         run(slot, &dir, &prompt, image.as_deref())
-        .unwrap_or_else(|e| serde_json::json!({ "error": e.to_string(), "memory": memory() }))
+            .unwrap_or_else(|e| serde_json::json!({ "error": e.to_string(), "memory": memory() }))
     })
     .unwrap_or_else(|| serde_json::json!({ "error": "engine thread stopped" }));
     CString::new(json.to_string()).map_or(std::ptr::null_mut(), CString::into_raw)

@@ -61,9 +61,9 @@ async fn bench_generate(
         }
     }
     drop(rx);
-    let report = gen_task
-        .await
-        .map_err(|e| nano_engine::Error::InvalidArgument(format!("bench worker join failed: {e}")))??;
+    let report = gen_task.await.map_err(|e| {
+        nano_engine::Error::InvalidArgument(format!("bench worker join failed: {e}"))
+    })??;
     Ok((report, pieces))
 }
 
@@ -93,7 +93,9 @@ async fn run_bench(args: &[String]) -> nano_engine::Result<()> {
         let sp = synth_path.clone();
         tokio::task::spawn_blocking(move || write_synthetic_lm_artifact(&sp, false))
             .await
-            .map_err(|e| nano_engine::Error::InvalidArgument(format!("bench init failed: {e}")))??;
+            .map_err(|e| {
+                nano_engine::Error::InvalidArgument(format!("bench init failed: {e}"))
+            })??;
         model_path = synth_path;
         Some(dir)
     };
@@ -110,12 +112,8 @@ async fn run_bench(args: &[String]) -> nano_engine::Result<()> {
             BENCH_WARMUP_PIECES,
         )
         .await?;
-        let (r1, p1) = bench_generate(
-            &handle,
-            BenchPrompt::Ids(ids.clone()),
-            BENCH_TARGET_PIECES,
-        )
-        .await?;
+        let (r1, p1) =
+            bench_generate(&handle, BenchPrompt::Ids(ids.clone()), BENCH_TARGET_PIECES).await?;
         let (r2, p2) = bench_generate(&handle, BenchPrompt::Ids(ids), BENCH_TARGET_PIECES).await?;
         (r1, p1, r2, p2)
     } else {

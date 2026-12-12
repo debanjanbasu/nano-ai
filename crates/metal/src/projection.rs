@@ -179,7 +179,6 @@ impl SignedHadamard512 {
     }
 }
 
-
 pub struct ProjectionKernels {
     int8_vec1: Pipeline,
     int8_vec2: Pipeline,
@@ -507,7 +506,6 @@ impl ProjectionKernels {
             AnyMatrix::Bf16(m) => self.bf16_matmul(batch, m, input, output, tokens),
         }
     }
-
 
     /// Small-batch (`tokens <= 2`) projection of up to three INT4 matrices (rows multiple of 4)
     /// sharing `input`, each written to `(output, byte offset)`.
@@ -1213,7 +1211,11 @@ impl ProjectionKernels {
                 set_val(enc, &count, 6);
                 dispatch_1d(enc, (matrix.rows as usize).div_ceil(8), 256);
             } else {
-                dispatch_1d(enc, (matrix.rows as usize).div_ceil(MV_TG_ROWS as usize), MV_THREADS);
+                dispatch_1d(
+                    enc,
+                    (matrix.rows as usize).div_ceil(MV_TG_ROWS as usize),
+                    MV_THREADS,
+                );
             }
             batch.record_dispatch();
             start = end;

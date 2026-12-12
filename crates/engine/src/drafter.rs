@@ -22,7 +22,8 @@ pub fn detect_degenerate_cycle(history: &[u32]) -> Option<(usize, usize)> {
         let c = &history[n - 3 * period..n - 2 * period];
         if a == b && b == c {
             let mut cycles = 3_usize;
-            while cycles < 16 && n >= period * (cycles + 1)
+            while cycles < 16
+                && n >= period * (cycles + 1)
                 && &history[n - period * (cycles + 1)..n - period * cycles] == a
             {
                 cycles += 1;

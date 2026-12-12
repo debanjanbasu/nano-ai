@@ -310,7 +310,6 @@ impl NanoOps {
         batch.record_dispatch();
     }
 
-
     pub fn swiglu(
         &self,
         batch: &mut CommandBatch,

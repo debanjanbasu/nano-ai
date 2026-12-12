@@ -171,15 +171,23 @@ impl Tokenizer {
         }
         // Every id stored in the file must be inside the vocabulary, and merge keys
         // must be strictly sorted (the BPE lookup binary-searches them).
-        if tok.words(HEADER_WORDS * 4, 256).iter().any(|&id| id as usize >= tokens)
-            || tok.words(tok.added_at, added).iter().any(|&id| id as usize >= tokens)
+        if tok
+            .words(HEADER_WORDS * 4, 256)
+            .iter()
+            .any(|&id| id as usize >= tokens)
+            || tok
+                .words(tok.added_at, added)
+                .iter()
+                .any(|&id| id as usize >= tokens)
         {
             return Err(bad());
         }
         let keys = tok.pairs(tok.keys_at);
         let values = tok.pairs(tok.values_at);
         if keys.windows(2).any(|w| w[0] >= w[1])
-            || keys.iter().any(|k| k[0] as usize >= tokens || k[1] as usize >= tokens)
+            || keys
+                .iter()
+                .any(|k| k[0] as usize >= tokens || k[1] as usize >= tokens)
             || values.iter().any(|v| v[1] as usize >= tokens)
         {
             return Err(bad());
@@ -258,9 +266,13 @@ impl Tokenizer {
                 .get(&first)
                 .and_then(|range| {
                     let hay = rest.as_bytes();
-                    self.added_table[range.clone()].iter().find(|&(offset, len, _)| {
-                        hay[at..].get(..*len).is_some_and(|window| window == &self.map[*offset..*offset + *len])
-                    })
+                    self.added_table[range.clone()]
+                        .iter()
+                        .find(|&(offset, len, _)| {
+                            hay[at..]
+                                .get(..*len)
+                                .is_some_and(|window| window == &self.map[*offset..*offset + *len])
+                        })
                 })
                 .map(|&(_, len, id)| (at, len, id))
         }) {
@@ -301,7 +313,9 @@ impl Tokenizer {
         let byte_ids = self.words(HEADER_WORDS * 4, 256);
         let n = piece.len();
         scratch.ids.clear();
-        scratch.ids.extend(piece.iter().map(|&b| byte_ids[b as usize]));
+        scratch
+            .ids
+            .extend(piece.iter().map(|&b| byte_ids[b as usize]));
         scratch.next.clear();
         scratch.next.extend(1..=n);
         scratch.prev.clear();
@@ -317,7 +331,10 @@ impl Tokenizer {
             // Skip entries made stale by an earlier merge.
             if scratch.ids[pos] == u32::MAX
                 || right >= n
-                || self.merge(scratch.ids[pos], scratch.ids[right]).map(|m| m[1]) != Some(merged)
+                || self
+                    .merge(scratch.ids[pos], scratch.ids[right])
+                    .map(|m| m[1])
+                    != Some(merged)
             {
                 continue;
             }
@@ -488,7 +505,11 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
             std::process::id(),
             TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
             Ok(file) => break (file, tmp),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
@@ -675,11 +696,21 @@ mod tests {
     use super::*;
 
     /// Tiny 4-token vocabulary: `0:"a"`, `1:"b"`, `2:"ab"`, `3:"c"`.
-    fn tiny_bytes(byte_ids: &[u32; 256], keys: &[[u32; 2]], values: &[[u32; 2]], added: &[u32]) -> Vec<u8> {
+    fn tiny_bytes(
+        byte_ids: &[u32; 256],
+        keys: &[[u32; 2]],
+        values: &[[u32; 2]],
+        added: &[u32],
+    ) -> Vec<u8> {
         let mut blob = b"ababc".to_vec();
         blob.resize(blob.len().next_multiple_of(4), 0);
         let mut out = MAGIC_MCTOK.to_vec();
-        for w in [4_u32, keys.len() as u32, added.len() as u32, blob.len() as u32] {
+        for w in [
+            4_u32,
+            keys.len() as u32,
+            added.len() as u32,
+            blob.len() as u32,
+        ] {
             out.extend_from_slice(&w.to_le_bytes());
         }
         for &w in byte_ids {

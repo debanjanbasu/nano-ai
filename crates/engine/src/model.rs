@@ -463,11 +463,26 @@ impl LayerWeights {
             ]);
         } else {
             expected.extend([
-                (full("linear_attn.in_proj_qkv.weight"), [CONV_CHANNELS as usize, WIDTH]),
-                (full("linear_attn.in_proj_z.weight"), [GDN_OUT_WIDTH as usize, WIDTH]),
-                (full("linear_attn.in_proj_a.weight"), [GDN_HEADS as usize, WIDTH]),
-                (full("linear_attn.in_proj_b.weight"), [GDN_HEADS as usize, WIDTH]),
-                (full("linear_attn.out_proj.weight"), [WIDTH, GDN_OUT_WIDTH as usize]),
+                (
+                    full("linear_attn.in_proj_qkv.weight"),
+                    [CONV_CHANNELS as usize, WIDTH],
+                ),
+                (
+                    full("linear_attn.in_proj_z.weight"),
+                    [GDN_OUT_WIDTH as usize, WIDTH],
+                ),
+                (
+                    full("linear_attn.in_proj_a.weight"),
+                    [GDN_HEADS as usize, WIDTH],
+                ),
+                (
+                    full("linear_attn.in_proj_b.weight"),
+                    [GDN_HEADS as usize, WIDTH],
+                ),
+                (
+                    full("linear_attn.out_proj.weight"),
+                    [WIDTH, GDN_OUT_WIDTH as usize],
+                ),
             ]);
         }
         let expected_refs: Vec<(&str, [usize; 2])> =
@@ -486,7 +501,10 @@ impl LayerWeights {
             ]);
         } else {
             f32_expected.extend([
-                (full("linear_attn.conv1d.weight"), CONV_CHANNELS as usize * 4),
+                (
+                    full("linear_attn.conv1d.weight"),
+                    CONV_CHANNELS as usize * 4,
+                ),
                 (full("linear_attn.A_log"), GDN_HEADS as usize),
                 (full("linear_attn.dt_bias"), GDN_HEADS as usize),
                 (full("linear_attn.norm.weight"), GDN_DIM as usize),
@@ -1017,7 +1035,6 @@ impl NanoEngine {
         self.mtp.is_some()
     }
 
-
     #[must_use]
     pub const fn has_vision(&self) -> bool {
         self.has_vision_region || self.vision.is_some()
@@ -1130,8 +1147,6 @@ impl NanoEngine {
             }
         }
     }
-
-
 
     /// Async twin: awaits the copy batch instead of blocking the worker thread.
     /// The disk persist is queued only after completion (its writer reads the buffers).
@@ -1588,29 +1603,32 @@ impl NanoEngine {
             }
             let rope_delta = ckpt.rope_delta;
             let restored_tokens = ckpt.tokens.clone();
-            self.position = matched;
-            self.mtp_pos = restored_mtp_len;
-            self.hot_base_pos = 0;
-            self.rope_delta = rope_delta;
-            self.active_tokens = restored_tokens;
-            self.recent_token_counts.clear();
-            self.dry_scratch.clear();
-            if restored_mtp_len == matched.saturating_sub(1) && matched < prompt_ids.len() {
-                let mut mtp_batch = CommandBatch::new(&self.ctx)?;
-                let h_buf = self.mtp_h_buf.clone();
-                self.encode_mtp_step(
-                    &mut mtp_batch,
-                    &[prompt_ids[matched]],
-                    None,
-                    (&h_buf, 0),
-                    restored_mtp_len,
-                    false,
-                    0,
-                )?;
-                mtp_batch.commit_and_wait()?;
-                self.mtp_pos = matched;
-            }
-            return Ok(matched);
+            let mtp_batch =
+                if restored_mtp_len == matched.saturating_sub(1) && matched < prompt_ids.len() {
+                    let mut mtp_batch = CommandBatch::new(&self.ctx)?;
+                    let h_buf = self.mtp_h_buf.clone();
+                    self.encode_mtp_step(
+                        &mut mtp_batch,
+                        &[prompt_ids[matched]],
+                        None,
+                        (&h_buf, 0),
+                        restored_mtp_len,
+                        false,
+                        0,
+                    )?;
+                    Some(mtp_batch)
+                } else {
+                    None
+                };
+            return Ok(RestorePrep::Restored(Box::new(RestoreBatch {
+                batch: Some(batch),
+                mtp_batch,
+                ckpt_idx,
+                matched,
+                restored_mtp_len,
+                rope_delta,
+                tokens: restored_tokens,
+            })));
         }
 
         self.reset();
@@ -2022,6 +2040,11 @@ impl NanoEngine {
 
     /// Tokenize (if needed) and teacher-force `prompt`, returning each token's text with its score.
     pub fn score_prompt(&mut self, prompt: ScorePrompt) -> crate::Result<ScoredPrompt> {
+        block_on_future(self.score_prompt_async(prompt))
+    }
+
+    /// Async twin of `score_prompt`.
+    pub async fn score_prompt_async(&mut self, prompt: ScorePrompt) -> crate::Result<ScoredPrompt> {
         let ids = match prompt {
             ScorePrompt::Text(text) => self.encode_text(&text)?,
             ScorePrompt::Ids(ids) => ids,
@@ -2536,8 +2559,6 @@ impl NanoEngine {
             Ok(())
         }
     }
-
-
 
     /// Encode a forward step and await GPU completion asynchronously without blocking the worker thread.
     async fn forward_step_async(
@@ -3904,7 +3925,27 @@ impl NanoEngine {
             self.sampling.greedy_ids_buffer().clone()
         };
         let seed = chain_base as u32;
-        self.encode_mtp_row_sample(batch, 0, slice_vocab, stochastic, top_k, gpu_params, seed)?;
+        let rep_len = if (self.rep_penalty - 1.0).abs() > 1e-4 || self.presence_penalty.abs() > 1e-4
+        {
+            self.sampling.prepare_repetition_penalty(
+                &self.recent_token_counts,
+                self.rep_penalty,
+                0.10,
+                self.presence_penalty,
+            )
+        } else {
+            None
+        };
+        self.encode_mtp_row_sample(
+            batch,
+            0,
+            slice_vocab,
+            stochastic,
+            top_k,
+            gpu_params,
+            seed,
+            rep_len,
+        )?;
         for j in 1..=max_chain {
             let slot = chain_base + j - 1;
             self.encode_mtp_step(
@@ -4416,6 +4457,19 @@ impl NanoEngine {
         Ok(encoded)
     }
 
+    /// Decode+patchify images on the blocking pool; async entry points call this so
+    /// image CPU work never parks the engine worker thread.
+    async fn prepare_images_async(images: Vec<Vec<u8>>) -> crate::Result<Vec<PreparedImage>> {
+        tokio::task::spawn_blocking(move || {
+            images
+                .iter()
+                .map(|raw| PreparedImage::from_bytes(raw, 1280))
+                .collect()
+        })
+        .await
+        .map_err(|e| Error::InvalidArgument(format!("image prep join failed: {e}")))?
+    }
+
     /// Asynchronously prefill and decode `prompt_ids`, awaiting GPU completion through Metal 4
     /// commit feedback.
     pub async fn generate_ids_streaming_async(
@@ -4424,13 +4478,8 @@ impl NanoEngine {
         params: SamplingParams,
         on_piece: impl FnMut(&str),
     ) -> crate::Result<GenerationReport> {
-        self.generate_ids_streaming_async_stoppable(
-            prompt_ids,
-            params,
-            on_piece,
-            || false,
-        )
-        .await
+        self.generate_ids_streaming_async_stoppable(prompt_ids, params, on_piece, || false)
+            .await
     }
 
     async fn generate_ids_streaming_async_stoppable(
@@ -5730,7 +5779,8 @@ impl NanoEngine {
                 } else {
                     Rope::Canvas(&rope_buf, 0)
                 };
-                self.forward_step(None, chunk.len(), rope, false, 0, 0)?;
+                self.forward_step_async(None, chunk.len(), rope, false, 0, 0)
+                    .await?;
                 self.position += chunk.len();
                 start = end;
             }
@@ -5771,7 +5821,6 @@ impl NanoEngine {
         self.reset();
         result
     }
-
 }
 
 /// A raw prompt to score: text the engine tokenizes, or token ids a client already produced.

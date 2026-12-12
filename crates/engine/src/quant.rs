@@ -4,9 +4,9 @@
 //! - `INT8_ROW` symmetric per-row int8
 //! - Deterministic 512-block signed-Hadamard transform (FWHT)
 
-use std::simd::f32x16;
 use half::f16;
 use nano_metal::projection::{HADAMARD_512, INT3_GROUP_BYTES};
+use std::simd::f32x16;
 
 /// Deterministic ±1 signs for `columns` (a multiple of 512) using `SplitMix64` seeded with `columns`.
 #[must_use]
@@ -87,7 +87,11 @@ pub fn fwht512_inverse_row(row: &mut [f32], signs: &[f32]) {
 /// Quantize a matrix `[rows, columns]` into group-64 4-bit `(codes, groups)` using L2-optimal
 /// clipping search + 2-iteration exact least-squares `(scale, bias)` fitting + FP14 snapping.
 #[must_use]
-pub fn quantize_matrix_int4_g64(weights: &[f32], rows: usize, columns: usize) -> (Vec<u8>, Vec<u8>) {
+pub fn quantize_matrix_int4_g64(
+    weights: &[f32],
+    rows: usize,
+    columns: usize,
+) -> (Vec<u8>, Vec<u8>) {
     const CLIPS: [f32; 5] = [1.0, 0.96, 0.92, 0.88, 0.84];
     let num_groups = columns.div_ceil(64);
     let mut codes = Vec::with_capacity(rows * num_groups * 32);
@@ -287,7 +291,8 @@ pub fn quantize_matrix_int3_g64_weighted(
                 // 2 iterations of exact weighted least-squares `(scale, bias)` coordinate refinement.
                 for _ in 0..2 {
                     let inv = if s_f > 1e-12 { 1.0 / s_f } else { 0.0 };
-                    let (mut sw, mut sq, mut sq2, mut sx, mut sqx) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+                    let (mut sw, mut sq, mut sq2, mut sx, mut sqx) =
+                        (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
                     for (i, &val) in grp.iter().enumerate() {
                         let wi = f64::from(w_imp.map_or(1.0, |w| w[i]));
                         let qv = f64::from(((val - b_f) * inv).round().clamp(0.0, 7.0));

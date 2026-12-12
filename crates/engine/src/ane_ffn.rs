@@ -138,7 +138,12 @@ fn ffn_mil_function(rows: u32) -> String {
     f.half("tp", ffn, rows, &format!("add(x = th, y = {})", fp16(1.0)));
     f.half("si", ffn, rows, "mul(x = gh, y = tp)");
     f.half("h", ffn, rows, "mul(x = si, y = um)");
-    f.half("hs", ffn, rows, &format!("mul(x = h, y = {})", fp16(DOWN_INPUT_SCALE)));
+    f.half(
+        "hs",
+        ffn,
+        rows,
+        &format!("mul(x = h, y = {})", fp16(DOWN_INPUT_SCALE)),
+    );
     f.matmul("yt", "wd_t", "hs", width);
 
     let stride = Y_LAYOUT.stride / Y_LAYOUT.element_bytes();
@@ -283,7 +288,10 @@ impl AneFfnOffload {
     /// unrotated matrices.
     pub fn resolve_ffn_handles(&mut self, artifact: &MappedArtifact) -> crate::Result<bool> {
         let supported = |(mat, rot): (AnyMatrix<'_>, bool)| {
-            !rot && matches!(mat, AnyMatrix::Int4(_) | AnyMatrix::Int3(_) | AnyMatrix::Int8(_))
+            !rot && matches!(
+                mat,
+                AnyMatrix::Int4(_) | AnyMatrix::Int3(_) | AnyMatrix::Int8(_)
+            )
         };
         self.ffn_handles = (0..LAYERS)
             .map(|layer| {
@@ -301,7 +309,11 @@ impl AneFfnOffload {
                     artifact
                         .matrix_handle(&format!("model.language_model.layers.{layer}.mlp.{name}"))
                 };
-                Ok(Some((h("gate_proj.weight")?, h("up_proj.weight")?, h("down_proj.weight")?)))
+                Ok(Some((
+                    h("gate_proj.weight")?,
+                    h("up_proj.weight")?,
+                    h("down_proj.weight")?,
+                )))
             })
             .collect::<crate::Result<Vec<_>>>()?;
         Ok(self.ffn_handles.iter().all(Option::is_some))
@@ -319,23 +331,24 @@ impl AneFfnOffload {
             return Ok(false);
         };
         let set = &self.sets[set_idx % self.sets.len()];
-        let stage_one = |h: MatrixHandle, dst: &Surface, batch: &mut CommandBatch| -> crate::Result<bool> {
-            match artifact.matrix_at(h) {
-                (AnyMatrix::Int4(m), false) => {
-                    self.kernels.stage_int4_half(batch, m, dst)?;
-                    Ok(true)
+        let stage_one =
+            |h: MatrixHandle, dst: &Surface, batch: &mut CommandBatch| -> crate::Result<bool> {
+                match artifact.matrix_at(h) {
+                    (AnyMatrix::Int4(m), false) => {
+                        self.kernels.stage_int4_half(batch, m, dst)?;
+                        Ok(true)
+                    }
+                    (AnyMatrix::Int3(m), false) => {
+                        self.kernels.stage_int3_half(batch, m, dst)?;
+                        Ok(true)
+                    }
+                    (AnyMatrix::Int8(m), false) => {
+                        self.kernels.stage_int8_half(batch, m, dst)?;
+                        Ok(true)
+                    }
+                    _ => Ok(false),
                 }
-                (AnyMatrix::Int3(m), false) => {
-                    self.kernels.stage_int3_half(batch, m, dst)?;
-                    Ok(true)
-                }
-                (AnyMatrix::Int8(m), false) => {
-                    self.kernels.stage_int8_half(batch, m, dst)?;
-                    Ok(true)
-                }
-                _ => Ok(false),
-            }
-        };
+            };
         Ok(stage_one(gate_h, &set.wg, batch)?
             && stage_one(up_h, &set.wu, batch)?
             && stage_one(down_h, &set.wd, batch)?)
@@ -467,13 +480,13 @@ impl AneState {
 
 #[must_use]
 pub fn relative_difference(gpu: &[f32], ane: &[f32]) -> f64 {
-    let (diff, reference) =
-        gpu.iter()
-            .zip(ane)
-            .fold((0.0_f64, 0.0_f64), |(d, r), (&g, &a)| {
-                let (g, a) = (f64::from(g), f64::from(a));
-                ((g - a).mul_add(g - a, d), g.mul_add(g, r))
-            });
+    let (diff, reference) = gpu
+        .iter()
+        .zip(ane)
+        .fold((0.0_f64, 0.0_f64), |(d, r), (&g, &a)| {
+            let (g, a) = (f64::from(g), f64::from(a));
+            ((g - a).mul_add(g - a, d), g.mul_add(g, r))
+        });
     if reference == 0.0 {
         0.0
     } else {
@@ -526,7 +539,12 @@ fn vmlp_mil_function(rows: u32) -> String {
 
     f.half("z2", ffn, rows, "mul(x = z, y = z)");
     f.half("z3", ffn, rows, "mul(x = z2, y = z)");
-    f.half("zc", ffn, rows, &format!("mul(x = z3, y = {})", fp16(0.044_715)));
+    f.half(
+        "zc",
+        ffn,
+        rows,
+        &format!("mul(x = z3, y = {})", fp16(0.044_715)),
+    );
     f.half("zi", ffn, rows, "add(x = z, y = zc)");
     f.half(
         "arg",
@@ -674,9 +692,9 @@ impl VisionAneOffload {
             let names = program.inputs(proc_idx);
             let mut inputs = Vec::with_capacity(names.len());
             for n in names {
-                let s = set.input(n, &x0, &tx).ok_or_else(|| {
-                    crate::Error::InvalidFormat(format!("unknown ANE input {n}"))
-                })?;
+                let s = set
+                    .input(n, &x0, &tx)
+                    .ok_or_else(|| crate::Error::InvalidFormat(format!("unknown ANE input {n}")))?;
                 inputs.push(s);
             }
             Ok(Arc::new(program.bind(proc_idx, &inputs, &y)?))
@@ -752,13 +770,17 @@ impl VisionAneOffload {
             }
         };
         batch.independent(|batch| {
-            let ok1 = stage_mat(&fc1_name, desc1, VIS_FFN, VIS_WIDTH, &set.w1, &set.s1, batch)?;
+            let ok1 = stage_mat(
+                &fc1_name, desc1, VIS_FFN, VIS_WIDTH, &set.w1, &set.s1, batch,
+            )?;
             if !ok1 {
                 return Ok(false);
             }
             self.kernels
                 .stage_bias(batch, (b1_buf, b1_off), VIS_FFN, &set.b1)?;
-            stage_mat(&fc2_name, desc2, VIS_WIDTH, VIS_FFN, &set.w2, &set.s2, batch)
+            stage_mat(
+                &fc2_name, desc2, VIS_WIDTH, VIS_FFN, &set.w2, &set.s2, batch,
+            )
         })
     }
 

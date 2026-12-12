@@ -8,8 +8,8 @@
 use std::path::Path;
 use std::time::Instant;
 
-use image::imageops::FilterType;
 use image::GenericImageView as _;
+use image::imageops::FilterType;
 use nano_metal::batch::CommandBatch;
 use nano_metal::buffer::MetalBuffer;
 use nano_metal::context::MetalContext;
@@ -78,7 +78,6 @@ impl PreparedImage {
         self.merged_h() * self.merged_w()
     }
 
-
     /// Decode and smart-resize an image from raw bytes (PNG/JPEG/WebP), matching `Yowie-2B`'s
     /// `prepare_model_image` + Yowie-2B `16×16` patcher (`max_pixels` capped for fast on-device `ViT`).
     pub fn from_bytes(bytes: &[u8], max_long_edge: usize) -> crate::Result<Self> {
@@ -99,7 +98,11 @@ impl PreparedImage {
         let (orig_w, orig_h) = (orig_w.max(1) as usize, orig_h.max(1) as usize);
 
         // 1. Scale down to `max_long_edge` (default 1024–1500) and cap total patches <= 4096 (1024 merged).
-        let cap_edge = if max_long_edge == 0 { 1024 } else { max_long_edge };
+        let cap_edge = if max_long_edge == 0 {
+            1024
+        } else {
+            max_long_edge
+        };
         let scale_edge = (cap_edge as f64 / orig_w.max(orig_h) as f64).min(1.0);
         let mut tw = ((orig_w as f64 * scale_edge).round() as usize).max(PATCH_ALIGN);
         let mut th = ((orig_h as f64 * scale_edge).round() as usize).max(PATCH_ALIGN);
@@ -116,7 +119,16 @@ impl PreparedImage {
         // Round to nearest multiple of 32 (`PATCH_SIZE * SPATIAL_MERGE`).
         let rw = ((tw + PATCH_ALIGN / 2) / PATCH_ALIGN).max(1) * PATCH_ALIGN;
         let rh = ((th + PATCH_ALIGN / 2) / PATCH_ALIGN).max(1) * PATCH_ALIGN;
-        let rgb = img.resize_exact(rw as u32, rh as u32, FilterType::CatmullRom).to_rgb8();
+        let rgb = if rw == orig_w && rh == orig_h {
+            // Already at target size: skip the identity CatmullRom resample and its copy.
+            match img {
+                image::DynamicImage::ImageRgb8(buf) => buf,
+                other => other.to_rgb8(),
+            }
+        } else {
+            img.resize_exact(rw as u32, rh as u32, FilterType::CatmullRom)
+                .to_rgb8()
+        };
 
         let grid_h = rh / PATCH_SIZE;
         let grid_w = rw / PATCH_SIZE;
@@ -167,7 +179,6 @@ impl PreparedImage {
             patches,
         })
     }
-
 }
 
 /// Encoded visual tokens (`[token_count, WIDTH=2048]`) + their 3D `(t, h, w)` coordinates.
@@ -184,10 +195,7 @@ pub struct EncodedImage {
 /// Handles `<|vision_start|> <|image_pad|>... <|vision_end|>` spans and returns
 /// `(flat_positions_4xN, rope_delta)` for `NanoOps::prepare_attention(Rope::Canvas)`.
 #[must_use]
-pub fn compute_mrope_positions(
-    token_ids: &[u32],
-    images: &[EncodedImage],
-) -> (Vec<u32>, i32) {
+pub fn compute_mrope_positions(token_ids: &[u32], images: &[EncodedImage]) -> (Vec<u32>, i32) {
     let total_tokens = token_ids.len();
     let mut pos = Vec::with_capacity(total_tokens * 4);
     let mut cur_pos = 0_u32;
@@ -329,15 +337,15 @@ fn read_f32_tensor(artifact: &MappedArtifact, name: &str) -> crate::Result<Vec<f
         _ => {
             return Err(Error::InvalidFormat(format!(
                 "MGVB tensor {name} must be F32 or BF16"
-            )))
+            )));
         }
     };
     let n = d.shape[0].checked_mul(d.shape[1]).ok_or_else(|| {
         Error::InvalidFormat(format!("MGVB tensor {name} shape product overflows"))
     })?;
-    let expected_bytes = n.checked_mul(elem_size).ok_or_else(|| {
-        Error::InvalidFormat(format!("MGVB tensor {name} byte size overflows"))
-    })?;
+    let expected_bytes = n
+        .checked_mul(elem_size)
+        .ok_or_else(|| Error::InvalidFormat(format!("MGVB tensor {name} byte size overflows")))?;
     let end = d
         .offset
         .checked_add(d.length)
@@ -463,16 +471,31 @@ fn apply_adapter_residual(
     adapter_tokens: &[f32],
     count: usize,
 ) -> crate::Result<Vec<f32>> {
-    let nw = read_f32_tensor_expected(artifact, &format!("{prefix}.norm.weight"), MGVB_ADAPTER_DIM)?;
+    let nw =
+        read_f32_tensor_expected(artifact, &format!("{prefix}.norm.weight"), MGVB_ADAPTER_DIM)?;
     let nb = read_f32_tensor_expected(artifact, &format!("{prefix}.norm.bias"), MGVB_ADAPTER_DIM)?;
-    let fc1 = read_f32_tensor_expected(artifact, &format!("{prefix}.fc1.weight"), MGVB_ADAPTER_DIM * 2 * MGVB_ADAPTER_DIM)?;
-    let fc2 = read_f32_tensor_expected(artifact, &format!("{prefix}.fc2.weight"), WIDTH * MGVB_ADAPTER_DIM * 2)?;
+    let fc1 = read_f32_tensor_expected(
+        artifact,
+        &format!("{prefix}.fc1.weight"),
+        MGVB_ADAPTER_DIM * 2 * MGVB_ADAPTER_DIM,
+    )?;
+    let fc2 = read_f32_tensor_expected(
+        artifact,
+        &format!("{prefix}.fc2.weight"),
+        WIDTH * MGVB_ADAPTER_DIM * 2,
+    )?;
     let normed = layernorm_rows(adapter_tokens, count, MGVB_ADAPTER_DIM, &nw, &nb);
     let mut h = matmul_row_major(&normed, count, MGVB_ADAPTER_DIM, &fc1, MGVB_ADAPTER_DIM * 2);
     for v in &mut h {
         *v = gelu_erf_f32(*v);
     }
-    Ok(matmul_row_major(&h, count, MGVB_ADAPTER_DIM * 2, &fc2, WIDTH))
+    Ok(matmul_row_major(
+        &h,
+        count,
+        MGVB_ADAPTER_DIM * 2,
+        &fc2,
+        WIDTH,
+    ))
 }
 
 fn run_mgvb(
@@ -484,19 +507,23 @@ fn run_mgvb(
     if height == 0 || width == 0 {
         return Err(Error::InvalidArgument("image grid is empty".into()));
     }
-    let n = height.checked_mul(width).ok_or_else(|| {
-        Error::InvalidArgument("image grid overflows".into())
-    })?;
-    let expected_native = n.checked_mul(WIDTH).ok_or_else(|| {
-        Error::InvalidArgument("image grid overflows".into())
-    })?;
+    let n = height
+        .checked_mul(width)
+        .ok_or_else(|| Error::InvalidArgument("image grid overflows".into()))?;
+    let expected_native = n
+        .checked_mul(WIDTH)
+        .ok_or_else(|| Error::InvalidArgument("image grid overflows".into()))?;
     if native.len() != expected_native {
         return Err(Error::InvalidFormat(format!(
             "MGVB native embeddings hold {} elements, expected {expected_native} for {height}x{width} grid",
             native.len()
         )));
     }
-    if !artifact.header.tensors.contains_key("unimodel.mgvb.input_norm.weight") {
+    if !artifact
+        .header
+        .tensors
+        .contains_key("unimodel.mgvb.input_norm.weight")
+    {
         return Ok(EncodedImage {
             token_count: n,
             embeddings: native[..n * WIDTH].to_vec(),
@@ -512,7 +539,11 @@ fn run_mgvb(
     }
 
     let in_norm_w = read_f32_tensor_expected(artifact, "unimodel.mgvb.input_norm.weight", WIDTH)?;
-    let in_proj = read_f32_tensor_expected(artifact, "unimodel.mgvb.input_proj.weight", MGVB_ADAPTER_DIM * WIDTH)?;
+    let in_proj = read_f32_tensor_expected(
+        artifact,
+        "unimodel.mgvb.input_proj.weight",
+        MGVB_ADAPTER_DIM * WIDTH,
+    )?;
     let null_q = read_f32_tensor_expected(artifact, "unimodel.mgvb.null_query", MGVB_ADAPTER_DIM)?;
 
     let normed = rmsnorm_rows(native, n, WIDTH, &in_norm_w);
@@ -533,10 +564,26 @@ fn run_mgvb(
     }
 
     // 1. Global branch (`8` multi-head cross-attention tokens)
-    let g_queries = read_f32_tensor_expected(artifact, "unimodel.mgvb.global_queries", MGVB_GLOBAL * MGVB_ADAPTER_DIM)?;
-    let g_qcond = read_f32_tensor_expected(artifact, "unimodel.mgvb.global_query_condition.weight", MGVB_ADAPTER_DIM * MGVB_ADAPTER_DIM)?;
-    let g_key_w = read_f32_tensor_expected(artifact, "unimodel.mgvb.global_key.weight", MGVB_ADAPTER_DIM * MGVB_ADAPTER_DIM)?;
-    let g_val_w = read_f32_tensor_expected(artifact, "unimodel.mgvb.global_value.weight", MGVB_ADAPTER_DIM * MGVB_ADAPTER_DIM)?;
+    let g_queries = read_f32_tensor_expected(
+        artifact,
+        "unimodel.mgvb.global_queries",
+        MGVB_GLOBAL * MGVB_ADAPTER_DIM,
+    )?;
+    let g_qcond = read_f32_tensor_expected(
+        artifact,
+        "unimodel.mgvb.global_query_condition.weight",
+        MGVB_ADAPTER_DIM * MGVB_ADAPTER_DIM,
+    )?;
+    let g_key_w = read_f32_tensor_expected(
+        artifact,
+        "unimodel.mgvb.global_key.weight",
+        MGVB_ADAPTER_DIM * MGVB_ADAPTER_DIM,
+    )?;
+    let g_val_w = read_f32_tensor_expected(
+        artifact,
+        "unimodel.mgvb.global_value.weight",
+        MGVB_ADAPTER_DIM * MGVB_ADAPTER_DIM,
+    )?;
 
     let q_delta = matmul_row_major(&null_q, 1, MGVB_ADAPTER_DIM, &g_qcond, MGVB_ADAPTER_DIM);
     let mut cond_q = g_queries;
@@ -581,7 +628,8 @@ fn run_mgvb(
                 avg_w[i] += w / (MGVB_GLOBAL_HEADS as f32);
                 let v_off = i * MGVB_ADAPTER_DIM + h * hd;
                 for d in 0..hd {
-                    global_adapter[out_off + d] = w.mul_add(gv[v_off + d], global_adapter[out_off + d]);
+                    global_adapter[out_off + d] =
+                        w.mul_add(gv[v_off + d], global_adapter[out_off + d]);
                 }
             }
         }
@@ -594,77 +642,105 @@ fn run_mgvb(
             }
         }
     }
-    let g_res = apply_adapter_residual(artifact, "unimodel.mgvb.global_residual", &global_adapter, MGVB_GLOBAL)?;
+    let g_res = apply_adapter_residual(
+        artifact,
+        "unimodel.mgvb.global_residual",
+        &global_adapter,
+        MGVB_GLOBAL,
+    )?;
     for i in 0..global_native.len() {
         global_native[i] += g_res[i];
     }
 
     // 2 & 3. Region (`64`, halo=1) & Fine (`440`, halo=0) segment-softmax branches
-    let run_segment_branch = |prefix: &str, cells: &[SpatialCell], halo: usize| -> crate::Result<Vec<f32>> {
-        let val_w = read_f32_tensor_expected(artifact, &format!("{prefix}_value.weight"), MGVB_ADAPTER_DIM * MGVB_ADAPTER_DIM)?;
-        let qry_w = read_f32_tensor_expected(artifact, &format!("{prefix}_query.weight"), MGVB_ADAPTER_DIM * MGVB_ADAPTER_DIM)?;
-        let pos_w = read_f32_tensor_expected(artifact, &format!("{prefix}_position.weight"), MGVB_ADAPTER_DIM * 4)?;
-        let scr_w = read_f32_tensor_expected(artifact, &format!("{prefix}_score.weight"), MGVB_ADAPTER_DIM)?;
+    let run_segment_branch =
+        |prefix: &str, cells: &[SpatialCell], halo: usize| -> crate::Result<Vec<f32>> {
+            let val_w = read_f32_tensor_expected(
+                artifact,
+                &format!("{prefix}_value.weight"),
+                MGVB_ADAPTER_DIM * MGVB_ADAPTER_DIM,
+            )?;
+            let qry_w = read_f32_tensor_expected(
+                artifact,
+                &format!("{prefix}_query.weight"),
+                MGVB_ADAPTER_DIM * MGVB_ADAPTER_DIM,
+            )?;
+            let pos_w = read_f32_tensor_expected(
+                artifact,
+                &format!("{prefix}_position.weight"),
+                MGVB_ADAPTER_DIM * 4,
+            )?;
+            let scr_w = read_f32_tensor_expected(
+                artifact,
+                &format!("{prefix}_score.weight"),
+                MGVB_ADAPTER_DIM,
+            )?;
 
-        let q_bias = matmul_row_major(&null_q, 1, MGVB_ADAPTER_DIM, &qry_w, MGVB_ADAPTER_DIM);
-        let v_all = matmul_row_major(&adapter, n, MGVB_ADAPTER_DIM, &val_w, MGVB_ADAPTER_DIM);
-        let p_all = matmul_row_major(&norm_coords, n, 4, &pos_w, MGVB_ADAPTER_DIM);
+            let q_bias = matmul_row_major(&null_q, 1, MGVB_ADAPTER_DIM, &qry_w, MGVB_ADAPTER_DIM);
+            let v_all = matmul_row_major(&adapter, n, MGVB_ADAPTER_DIM, &val_w, MGVB_ADAPTER_DIM);
+            let p_all = matmul_row_major(&norm_coords, n, 4, &pos_w, MGVB_ADAPTER_DIM);
 
-        let mut token_logits = vec![0.0_f32; n];
-        for i in 0..n {
-            let mut s = 0.0_f32;
-            let base = i * MGVB_ADAPTER_DIM;
-            for d in 0..MGVB_ADAPTER_DIM {
-                let h = (v_all[base + d] + q_bias[d] + p_all[base + d]).tanh();
-                s = scr_w[d].mul_add(h, s);
-            }
-            token_logits[i] = s;
-        }
-
-        let seg_count = cells.len();
-        let mut pooled_native = vec![0.0_f32; seg_count * WIDTH];
-        let mut pooled_adapter = vec![0.0_f32; seg_count * MGVB_ADAPTER_DIM];
-        for (cid, c) in cells.iter().enumerate() {
-            let top = c.top.saturating_sub(halo);
-            let left = c.left.saturating_sub(halo);
-            let bottom = (c.bottom + halo).min(height);
-            let right = (c.right + halo).min(width);
-            let mut mx = f32::NEG_INFINITY;
-            for r in top..bottom {
-                for col in left..right {
-                    mx = mx.max(token_logits[r * width + col]);
+            let mut token_logits = vec![0.0_f32; n];
+            for i in 0..n {
+                let mut s = 0.0_f32;
+                let base = i * MGVB_ADAPTER_DIM;
+                for d in 0..MGVB_ADAPTER_DIM {
+                    let h = (v_all[base + d] + q_bias[d] + p_all[base + d]).tanh();
+                    s = scr_w[d].mul_add(h, s);
                 }
+                token_logits[i] = s;
             }
-            let mut sum = 0.0_f32;
-            for r in top..bottom {
-                for col in left..right {
-                    sum += (token_logits[r * width + col] - mx).exp();
-                }
-            }
-            let inv_s = 1.0 / sum;
-            let dst_n = &mut pooled_native[cid * WIDTH..(cid + 1) * WIDTH];
-            let dst_a = &mut pooled_adapter[cid * MGVB_ADAPTER_DIM..(cid + 1) * MGVB_ADAPTER_DIM];
-            for r in top..bottom {
-                for col in left..right {
-                    let ti = r * width + col;
-                    let w = (token_logits[ti] - mx).exp() * inv_s;
-                    let src_n = &native[ti * WIDTH..(ti + 1) * WIDTH];
-                    for d in 0..WIDTH {
-                        dst_n[d] = w.mul_add(src_n[d], dst_n[d]);
-                    }
-                    let src_a = &adapter[ti * MGVB_ADAPTER_DIM..(ti + 1) * MGVB_ADAPTER_DIM];
-                    for d in 0..MGVB_ADAPTER_DIM {
-                        dst_a[d] = w.mul_add(src_a[d], dst_a[d]);
+
+            let seg_count = cells.len();
+            let mut pooled_native = vec![0.0_f32; seg_count * WIDTH];
+            let mut pooled_adapter = vec![0.0_f32; seg_count * MGVB_ADAPTER_DIM];
+            for (cid, c) in cells.iter().enumerate() {
+                let top = c.top.saturating_sub(halo);
+                let left = c.left.saturating_sub(halo);
+                let bottom = (c.bottom + halo).min(height);
+                let right = (c.right + halo).min(width);
+                let mut mx = f32::NEG_INFINITY;
+                for r in top..bottom {
+                    for col in left..right {
+                        mx = mx.max(token_logits[r * width + col]);
                     }
                 }
+                let mut sum = 0.0_f32;
+                for r in top..bottom {
+                    for col in left..right {
+                        sum += (token_logits[r * width + col] - mx).exp();
+                    }
+                }
+                let inv_s = 1.0 / sum;
+                let dst_n = &mut pooled_native[cid * WIDTH..(cid + 1) * WIDTH];
+                let dst_a =
+                    &mut pooled_adapter[cid * MGVB_ADAPTER_DIM..(cid + 1) * MGVB_ADAPTER_DIM];
+                for r in top..bottom {
+                    for col in left..right {
+                        let ti = r * width + col;
+                        let w = (token_logits[ti] - mx).exp() * inv_s;
+                        let src_n = &native[ti * WIDTH..(ti + 1) * WIDTH];
+                        for d in 0..WIDTH {
+                            dst_n[d] = w.mul_add(src_n[d], dst_n[d]);
+                        }
+                        let src_a = &adapter[ti * MGVB_ADAPTER_DIM..(ti + 1) * MGVB_ADAPTER_DIM];
+                        for d in 0..MGVB_ADAPTER_DIM {
+                            dst_a[d] = w.mul_add(src_a[d], dst_a[d]);
+                        }
+                    }
+                }
             }
-        }
-        let res = apply_adapter_residual(artifact, &format!("{prefix}_residual"), &pooled_adapter, seg_count)?;
-        for i in 0..pooled_native.len() {
-            pooled_native[i] += res[i];
-        }
-        Ok(pooled_native)
-    };
+            let res = apply_adapter_residual(
+                artifact,
+                &format!("{prefix}_residual"),
+                &pooled_adapter,
+                seg_count,
+            )?;
+            for i in 0..pooled_native.len() {
+                pooled_native[i] += res[i];
+            }
+            Ok(pooled_native)
+        };
 
     let region_cells = partition_spatial_grid(1, height, width, MGVB_REGION);
     let fine_cells = partition_spatial_grid(1, height, width, MGVB_FINE);
@@ -692,8 +768,13 @@ fn run_mgvb(
         ]);
     }
 
-    let gran_emb = read_f32_tensor_expected(artifact, "unimodel.mgvb.granularity_embedding.weight", 3 * WIDTH)?;
-    let out_pos_w = read_f32_tensor_expected(artifact, "unimodel.mgvb.output_position.weight", WIDTH * 4)?;
+    let gran_emb = read_f32_tensor_expected(
+        artifact,
+        "unimodel.mgvb.granularity_embedding.weight",
+        3 * WIDTH,
+    )?;
+    let out_pos_w =
+        read_f32_tensor_expected(artifact, "unimodel.mgvb.output_position.weight", WIDTH * 4)?;
     let decorate = |tokens: &mut [f32], pos_slice: &[[u32; 3]], gran: usize| {
         let g_row = &gran_emb[gran * WIDTH..(gran + 1) * WIDTH];
         for (i, &[t, h, w]) in pos_slice.iter().enumerate() {
@@ -715,11 +796,7 @@ fn run_mgvb(
         &positions[MGVB_GLOBAL..MGVB_GLOBAL + MGVB_REGION],
         1,
     );
-    decorate(
-        &mut fine_tokens,
-        &positions[MGVB_GLOBAL + MGVB_REGION..],
-        2,
-    );
+    decorate(&mut fine_tokens, &positions[MGVB_GLOBAL + MGVB_REGION..], 2);
 
     let mut embeddings = Vec::with_capacity(MGVB_BUDGET * WIDTH);
     embeddings.extend_from_slice(&global_native);
@@ -861,7 +938,8 @@ impl VisionEncoder {
             }
             _ => {
                 let lin = self.linear_spec(w_name, b_name)?;
-                self.vision.gemm(batch, lin, input, output, tokens, epilogue);
+                self.vision
+                    .gemm(batch, lin, input, output, tokens, epilogue);
             }
         }
         Ok(())
@@ -1049,7 +1127,8 @@ impl VisionEncoder {
             let (qkv_mat, _) = self.artifact.matrix(&qkv_w)?;
             match qkv_mat {
                 AnyMatrix::Int4(m) => {
-                    let AnyMatrix::Int4(qm) = AnyMatrix::Int4(m).slice_rows(0, VIT_WIDTH as u32) else {
+                    let AnyMatrix::Int4(qm) = AnyMatrix::Int4(m).slice_rows(0, VIT_WIDTH as u32)
+                    else {
                         unreachable!()
                     };
                     let AnyMatrix::Int4(km) =
@@ -1079,12 +1158,17 @@ impl VisionEncoder {
                 }
                 _ => {
                     for (idx, dst) in [(&self.q, 0), (&self.k, 1), (&self.v, 2)] {
-                        let slice = qkv_mat.slice_rows(idx_u32(dst) * VIT_WIDTH as u32, VIT_WIDTH as u32);
-                        self.proj.matmul(&mut batch, slice, &self.normed, idx, tokens)?;
+                        let slice =
+                            qkv_mat.slice_rows(idx_u32(dst) * VIT_WIDTH as u32, VIT_WIDTH as u32);
+                        self.proj
+                            .matmul(&mut batch, slice, &self.normed, idx, tokens)?;
                         self.vision.bias_epilogue(
                             &mut batch,
                             idx,
-                            (&self.artifact.payload_buffer, qkv_bd.offset + dst * b_stride),
+                            (
+                                &self.artifact.payload_buffer,
+                                qkv_bd.offset + dst * b_stride,
+                            ),
                             idx,
                             VIT_WIDTH as u32,
                             tokens,
@@ -1102,8 +1186,15 @@ impl VisionEncoder {
                 image.grid_h as u32,
                 image.grid_w as u32,
             );
-            self.vision
-                .attention(&mut batch, &self.q, &self.k, &self.v, &self.attn_out, tokens, 0);
+            self.vision.attention(
+                &mut batch,
+                &self.q,
+                &self.k,
+                &self.v,
+                &self.attn_out,
+                tokens,
+                0,
+            );
 
             // Output projection + residual
             self.run_linear(
@@ -1131,9 +1222,7 @@ impl VisionEncoder {
                 tokens,
                 1e-6,
             );
-            let ran_ane = if use_ane
-                && let Some(offload) = vision_ane
-            {
+            let ran_ane = if use_ane && let Some(offload) = vision_ane {
                 offload.encode_layer_mlp(
                     &mut batch,
                     &self.artifact,
@@ -1170,7 +1259,8 @@ impl VisionEncoder {
 
         // 3. Merger (`LayerNorm(1024)` per patch -> already in 2×2 spatial-merge block order -> `[N/4, 4096]`)
         let (mnw, mnb) = (
-            self.artifact.descriptor("model.visual.merger.norm.weight")?,
+            self.artifact
+                .descriptor("model.visual.merger.norm.weight")?,
             self.artifact.descriptor("model.visual.merger.norm.bias")?,
         );
         self.vision.layernorm(

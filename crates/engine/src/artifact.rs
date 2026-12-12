@@ -148,7 +148,10 @@ pub struct ArtifactHeader {
     pub regions: BTreeMap<String, RegionDescriptor>,
 }
 
-#[expect(clippy::trivially_copy_pass_by_ref, reason = "serde `skip_serializing_if` signature")]
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde `skip_serializing_if` signature"
+)]
 const fn is_zero(value: &u64) -> bool {
     *value == 0
 }
@@ -181,7 +184,10 @@ fn par_for(count: usize, job: impl Fn(usize) + Sync) {
 fn par_each<T: Send>(jobs: Vec<T>, work: impl Fn(T) + Sync) {
     let slots: Vec<Mutex<Option<T>>> = jobs.into_iter().map(|job| Mutex::new(Some(job))).collect();
     par_for(slots.len(), |i| {
-        let job = slots[i].lock().unwrap_or_else(PoisonError::into_inner).take();
+        let job = slots[i]
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
         if let Some(job) = job {
             work(job);
         }
@@ -198,14 +204,11 @@ pub struct MappedArtifact {
 }
 
 pub(crate) fn hex(bytes: &[u8]) -> String {
-    bytes
-        .iter()
-        .fold(String::with_capacity(64), |mut out, b| {
-            let _ = write!(out, "{b:02x}");
-            out
-        })
+    bytes.iter().fold(String::with_capacity(64), |mut out, b| {
+        let _ = write!(out, "{b:02x}");
+        out
+    })
 }
-
 
 /// Transpose 4-byte streams `(b0, b1, b2, b3)` -> `[all b0, all b1, all b2, all b3]` for Zstd.
 #[must_use]
@@ -246,13 +249,7 @@ pub fn byte_shuffle4_encode(input: &[u8]) -> Vec<u8> {
 }
 
 /// Inverse of `byte_shuffle4_encode`: re-interleave 4 byte planes into `output` using NEON `ST4` / `u8x16` SIMD.
-fn byte_shuffle4_decode_chunk(
-    p0: &[u8],
-    p1: &[u8],
-    p2: &[u8],
-    p3: &[u8],
-    output: &mut [u8],
-) {
+fn byte_shuffle4_decode_chunk(p0: &[u8], p1: &[u8], p2: &[u8], p3: &[u8], output: &mut [u8]) {
     let n4 = p0.len();
     let mut idx = 0;
     #[cfg(target_arch = "aarch64")]
@@ -450,10 +447,7 @@ pub fn unshuffle4_and_untranspose_2d(input: &[u8], src_rows: usize, src_cols: us
 ///    transpose `codes` (`[rows, cols/2] -> [cols/2, rows]`) and pre-apply `byte_shuffle4_decode`
 ///    so that after global `byte_shuffle4_encode` each column across the 248,094 vocabulary rows
 ///    remains contiguous.
-pub fn col_delta_pre_encode_in_place(
-    buf: &mut [u8],
-    tensors: &BTreeMap<String, TensorDescriptor>,
-) {
+pub fn col_delta_pre_encode_in_place(buf: &mut [u8], tensors: &BTreeMap<String, TensorDescriptor>) {
     let deltas: Vec<(usize, usize, usize, usize, usize, usize)> = tensors
         .values()
         .filter_map(|td| {
@@ -617,7 +611,10 @@ pub fn col_delta_pre_encode_in_place(
 }
 
 /// Split `buf` into mutable slices for `ranges` (`(start, len)`, sorted, non-overlapping).
-fn split_disjoint<'a>(mut buf: &'a mut [u8], ranges: &[(usize, usize)]) -> crate::Result<Vec<&'a mut [u8]>> {
+fn split_disjoint<'a>(
+    mut buf: &'a mut [u8],
+    ranges: &[(usize, usize)],
+) -> crate::Result<Vec<&'a mut [u8]>> {
     let mut out = Vec::with_capacity(ranges.len());
     let mut base = 0;
     for &(start, len) in ranges {
@@ -625,7 +622,9 @@ fn split_disjoint<'a>(mut buf: &'a mut [u8], ranges: &[(usize, usize)]) -> crate
             .checked_sub(base)
             .ok_or_else(|| Error::InvalidFormat("overlapping tensor ranges".into()))?;
         if skip.checked_add(len).is_none_or(|end| end > buf.len()) {
-            return Err(Error::InvalidFormat("tensor range out of payload bounds".into()));
+            return Err(Error::InvalidFormat(
+                "tensor range out of payload bounds".into(),
+            ));
         }
         let (slice, rest) = std::mem::take(&mut buf)[skip..].split_at_mut(len);
         out.push(slice);
@@ -672,16 +671,23 @@ pub fn col_delta_post_decode_in_place(
     let int4: Vec<&TensorDescriptor> = unique
         .iter()
         .copied()
-        .filter(|td| td.dtype == TensorDtype::Int4G64 && td.delta_from.is_none() && td.aux_length > 0)
+        .filter(|td| {
+            td.dtype == TensorDtype::Int4G64 && td.delta_from.is_none() && td.aux_length > 0
+        })
         .collect();
     let int3: Vec<&TensorDescriptor> = unique
         .iter()
         .copied()
-        .filter(|td| td.dtype == TensorDtype::Int3G64 && td.delta_from.is_none() && td.aux_length > 0)
+        .filter(|td| {
+            td.dtype == TensorDtype::Int3G64 && td.delta_from.is_none() && td.aux_length > 0
+        })
         .collect();
 
     // 1. Restore biases predicted from scales (`INT4` and `INT3`).
-    let mut aux_ranges: Vec<(usize, usize)> = int4.iter().map(|td| (td.aux_offset, td.aux_length)).collect();
+    let mut aux_ranges: Vec<(usize, usize)> = int4
+        .iter()
+        .map(|td| (td.aux_offset, td.aux_length))
+        .collect();
     aux_ranges.sort_unstable();
     aux_ranges.dedup();
     let aux_jobs: Vec<&mut [u8]> = split_disjoint(buf, &aux_ranges)?
@@ -701,8 +707,10 @@ pub fn col_delta_post_decode_in_place(
         }
     });
     if !int3.is_empty() {
-        let mut aux3_ranges: Vec<(usize, usize)> =
-            int3.iter().map(|td| (td.aux_offset, td.aux_length)).collect();
+        let mut aux3_ranges: Vec<(usize, usize)> = int3
+            .iter()
+            .map(|td| (td.aux_offset, td.aux_length))
+            .collect();
         aux3_ranges.sort_unstable();
         aux3_ranges.dedup();
         let aux3_jobs: Vec<&mut [u8]> = split_disjoint(buf, &aux3_ranges)?
@@ -762,7 +770,8 @@ pub fn col_delta_post_decode_in_place(
         .collect();
     let mut jobs = Vec::new();
     for td in &qz_tensors {
-        let (Some(codes), Some(aux)) = (slices.remove(&td.offset), slices.remove(&td.aux_offset)) else {
+        let (Some(codes), Some(aux)) = (slices.remove(&td.offset), slices.remove(&td.aux_offset))
+        else {
             continue;
         };
         let aux: &[u8] = aux;
@@ -774,7 +783,12 @@ pub fn col_delta_post_decode_in_place(
         }
     }
     par_each(jobs, |(codes, aux)| {
-        for (group, sb) in codes.as_chunks_mut::<32>().0.iter_mut().zip(aux.as_chunks::<4>().0) {
+        for (group, sb) in codes
+            .as_chunks_mut::<32>()
+            .0
+            .iter_mut()
+            .zip(aux.as_chunks::<4>().0)
+        {
             let sc = half::f16::from_le_bytes([sb[0], sb[1]]).to_f32();
             let bs = half::f16::from_le_bytes([sb[2], sb[3]]).to_f32();
             let qz = if sc > 0.0 {
@@ -814,7 +828,8 @@ pub fn col_delta_post_decode_in_place(
             .collect();
         let mut jobs3 = Vec::new();
         for td in &qz3_tensors {
-            let (Some(codes), Some(aux)) = (slices3.remove(&td.offset), slices3.remove(&td.aux_offset))
+            let (Some(codes), Some(aux)) =
+                (slices3.remove(&td.offset), slices3.remove(&td.aux_offset))
             else {
                 continue;
             };
@@ -882,7 +897,13 @@ pub fn col_delta_post_decode_in_place(
 
 /// Decompress one zstd frame of `out.len()` bytes into `out`, un-shuffling byte planes when
 /// `shuffled` (`parallel` lets a lone payload-sized legacy frame use every core).
-fn decode_frame(src: &[u8], out: &mut [u8], dict: &[u8], shuffled: bool, parallel: bool) -> crate::Result<()> {
+fn decode_frame(
+    src: &[u8],
+    out: &mut [u8],
+    dict: &[u8],
+    shuffled: bool,
+    parallel: bool,
+) -> crate::Result<()> {
     let mut decoder = zstd::bulk::Decompressor::with_dictionary(dict)?;
     // Legacy single-frame artifacts use a 2^28 window (above zstd's default limit).
     decoder.window_log_max(31)?;
@@ -915,7 +936,9 @@ fn decode_frame(src: &[u8], out: &mut [u8], dict: &[u8], shuffled: bool, paralle
 fn decode_payload(header: &ArtifactHeader, body: &[u8], dst: &mut [u8]) -> crate::Result<()> {
     let mode = header.compression.as_deref().unwrap_or("none");
     if !matches!(mode, "zstd" | "zstd_shuffle4" | "zstd_col_delta") {
-        return Err(Error::InvalidFormat(format!("unsupported compression {mode}")));
+        return Err(Error::InvalidFormat(format!(
+            "unsupported compression {mode}"
+        )));
     }
     let shuffled = mode != "zstd";
     let (dict, stream) = body
@@ -931,7 +954,9 @@ fn decode_payload(header: &ArtifactHeader, body: &[u8], dst: &mut [u8]) -> crate
         || !frame_bytes.is_multiple_of(4)
         || sizes.len() != dst.len().div_ceil(frame_bytes)
     {
-        return Err(Error::InvalidFormat("zstd frame table does not match payload".into()));
+        return Err(Error::InvalidFormat(
+            "zstd frame table does not match payload".into(),
+        ));
     }
     let mut frames = Vec::with_capacity(sizes.len());
     let mut rest = stream;
@@ -943,7 +968,10 @@ fn decode_payload(header: &ArtifactHeader, body: &[u8], dst: &mut [u8]) -> crate
         rest = tail;
     }
     let parallel = frames.len() == 1;
-    let jobs: Vec<(&[u8], &mut [u8])> = frames.into_iter().zip(dst.chunks_mut(frame_bytes)).collect();
+    let jobs: Vec<(&[u8], &mut [u8])> = frames
+        .into_iter()
+        .zip(dst.chunks_mut(frame_bytes))
+        .collect();
     let first_error = Mutex::new(None);
     par_each(jobs, |(src, out)| {
         if let Err(e) = decode_frame(src, out, dict, shuffled, parallel) {
@@ -953,7 +981,10 @@ fn decode_payload(header: &ArtifactHeader, body: &[u8], dst: &mut [u8]) -> crate
                 .get_or_insert(e);
         }
     });
-    if let Some(e) = first_error.into_inner().unwrap_or_else(PoisonError::into_inner) {
+    if let Some(e) = first_error
+        .into_inner()
+        .unwrap_or_else(PoisonError::into_inner)
+    {
         return Err(e);
     }
     if mode == "zstd_col_delta" {
@@ -965,7 +996,11 @@ fn decode_payload(header: &ArtifactHeader, body: &[u8], dst: &mut [u8]) -> crate
 /// Apply the lossless `zstd_col_delta` transforms to `canonical` and compress it into independent
 /// `ZSTD_FRAME_BYTES` frames (byte-shuffled per frame) on every core; records the frame table in
 /// `header` and returns the concatenated frames.
-fn encode_payload(header: &mut ArtifactHeader, mut canonical: Vec<u8>, level: i32) -> crate::Result<Vec<u8>> {
+fn encode_payload(
+    header: &mut ArtifactHeader,
+    mut canonical: Vec<u8>,
+    level: i32,
+) -> crate::Result<Vec<u8>> {
     col_delta_pre_encode_in_place(&mut canonical, &header.tensors);
     let chunks: Vec<&[u8]> = canonical.chunks(ZSTD_FRAME_BYTES).collect();
     let frames: Vec<Mutex<crate::Result<Vec<u8>>>> =
@@ -1028,7 +1063,12 @@ fn sync_parent_dir(path: &Path) {
 /// Atomically write `magic`, `header` and the stored payload `body` to `path`; returns the file size.
 /// The temp file is fsynced before the rename and the parent directory after it, so a
 /// crash can never leave a truncated artifact at `path`.
-fn write_artifact(path: &Path, magic: [u8; 8], header: &ArtifactHeader, body: &[u8]) -> crate::Result<usize> {
+fn write_artifact(
+    path: &Path,
+    magic: [u8; 8],
+    header: &ArtifactHeader,
+    body: &[u8],
+) -> crate::Result<usize> {
     validate_writer_header(header)?;
     let header_bytes = serde_json::to_vec(header)?;
     let payload_start = (16 + header_bytes.len()).div_ceil(METAL_PAGE) * METAL_PAGE;
@@ -1063,16 +1103,18 @@ fn write_artifact(path: &Path, magic: [u8; 8], header: &ArtifactHeader, body: &[
 /// Read magic, JSON header and payload start (16-KiB aligned) from an artifact file mapping.
 fn parse_header(map: &[u8], path: &Path) -> crate::Result<([u8; 8], ArtifactHeader, usize)> {
     let (Some(magic), Some(len_bytes)) = (map.first_chunk::<8>(), map.get(8..16)) else {
-        return Err(Error::InvalidFormat(format!("{}: truncated artifact", path.display())));
+        return Err(Error::InvalidFormat(format!(
+            "{}: truncated artifact",
+            path.display()
+        )));
     };
     let header_len = u64::from_le_bytes(
         len_bytes
             .try_into()
             .map_err(|_| Error::InvalidFormat("header length slice".into()))?,
     );
-    let header_len = usize::try_from(header_len).map_err(|_| {
-        Error::InvalidFormat("header length does not fit in usize".into())
-    })?;
+    let header_len = usize::try_from(header_len)
+        .map_err(|_| Error::InvalidFormat("header length does not fit in usize".into()))?;
     let header_end = 16_usize
         .checked_add(header_len)
         .ok_or_else(|| Error::InvalidFormat("header length overflows".into()))?;
@@ -1154,7 +1196,9 @@ pub fn zstd_decompress_with_dict(data: &[u8], dict: &[u8], limit: usize) -> crat
     let mut out = Vec::new();
     dec.take(limit as u64 + 1).read_to_end(&mut out)?;
     if out.len() > limit {
-        return Err(Error::InvalidArgument(format!("zstd output exceeds {limit} bytes")));
+        return Err(Error::InvalidArgument(format!(
+            "zstd output exceeds {limit} bytes"
+        )));
     }
     Ok(out)
 }
@@ -1181,7 +1225,10 @@ fn expected_tensor_bytes(desc: &TensorDescriptor) -> Option<(usize, usize)> {
         }
         TensorDtype::Int3G64 => {
             let groups = cols.div_ceil(64);
-            Some((mul(mul(rows, groups)?, INT3_GROUP_BYTES)?, mul(mul(rows, groups)?, 4)?))
+            Some((
+                mul(mul(rows, groups)?, INT3_GROUP_BYTES)?,
+                mul(mul(rows, groups)?, 4)?,
+            ))
         }
         TensorDtype::Ptq1 => Some((mul(mul(rows, cols / 128)?, 28)?, 0)),
         TensorDtype::Int8Row => Some((mul(rows, cols)?, mul(rows, 4)?)),
@@ -1202,9 +1249,8 @@ pub fn validate_tensor_descriptor(name: &str, desc: &TensorDescriptor) -> crate:
             "tensor {name} has a zero-sized dimension"
         )));
     }
-    let (expected_len, expected_aux) = expected_tensor_bytes(desc).ok_or_else(|| {
-        Error::InvalidFormat(format!("tensor {name} size overflows usize"))
-    })?;
+    let (expected_len, expected_aux) = expected_tensor_bytes(desc)
+        .ok_or_else(|| Error::InvalidFormat(format!("tensor {name} size overflows usize")))?;
     if desc.length != expected_len {
         return Err(Error::InvalidFormat(format!(
             "tensor {name} length {} does not match {:?} shape {:?} (expected {expected_len})",
@@ -1260,9 +1306,8 @@ pub fn validate_expected_shapes(
 /// mismatched aux can never be persisted as a silently "successful" artifact.
 fn validate_writer_header(header: &ArtifactHeader) -> crate::Result<()> {
     if !header.tensors.is_empty() {
-        let payload_len = usize::try_from(header.payload_length).map_err(|_| {
-            Error::InvalidFormat("payload length does not fit in usize".into())
-        })?;
+        let payload_len = usize::try_from(header.payload_length)
+            .map_err(|_| Error::InvalidFormat("payload length does not fit in usize".into()))?;
         validate_tensor_bounds(header, payload_len)?;
     }
     for region in header.regions.values() {
@@ -1272,7 +1317,9 @@ fn validate_writer_header(header: &ArtifactHeader) -> crate::Result<()> {
         for (name, desc) in &region.tensors {
             validate_tensor_descriptor(name, desc)?;
             let out_of_bounds = |offset: usize, length: usize| {
-                offset.checked_add(length).is_none_or(|end| end > payload_len)
+                offset
+                    .checked_add(length)
+                    .is_none_or(|end| end > payload_len)
             };
             if out_of_bounds(desc.offset, desc.length)
                 || (desc.aux_length > 0 && out_of_bounds(desc.aux_offset, desc.aux_length))
@@ -1292,7 +1339,9 @@ fn validate_tensor_bounds(header: &ArtifactHeader, payload_len: usize) -> crate:
     for (name, desc) in &header.tensors {
         validate_tensor_descriptor(name, desc)?;
         let out_of_bounds = |offset: usize, length: usize| {
-            offset.checked_add(length).is_none_or(|end| end > payload_len)
+            offset
+                .checked_add(length)
+                .is_none_or(|end| end > payload_len)
         };
         if out_of_bounds(desc.offset, desc.length)
             || (desc.aux_length > 0 && out_of_bounds(desc.aux_offset, desc.aux_length))
@@ -1301,10 +1350,8 @@ fn validate_tensor_bounds(header: &ArtifactHeader, payload_len: usize) -> crate:
                 "tensor {name} out of payload bounds"
             )));
         }
-        let (expected_len, expected_aux) =
-            expected_tensor_bytes(desc).ok_or_else(|| {
-                Error::InvalidFormat(format!("tensor {name} size overflows usize"))
-            })?;
+        let (expected_len, expected_aux) = expected_tensor_bytes(desc)
+            .ok_or_else(|| Error::InvalidFormat(format!("tensor {name} size overflows usize")))?;
         if desc.length != expected_len {
             return Err(Error::InvalidFormat(format!(
                 "tensor {name} length {} does not match {:?} shape {:?} (expected {expected_len})",
@@ -1326,7 +1373,12 @@ fn validate_tensor_bounds(header: &ArtifactHeader, payload_len: usize) -> crate:
 /// artifacts written without one) is accepted.
 ///
 /// Verifying hashes the payload, one full pass over the bytes — that cost is unavoidable.
-fn verify_sha256(sha_hex: &str, bytes: &[u8], expected_len: usize, context: &str) -> crate::Result<()> {
+fn verify_sha256(
+    sha_hex: &str,
+    bytes: &[u8],
+    expected_len: usize,
+    context: &str,
+) -> crate::Result<()> {
     if sha_hex.is_empty() {
         return Ok(());
     }
@@ -1354,18 +1406,22 @@ impl MappedArtifact {
         drop(file);
         let (magic, header, file_payload_start) = parse_header(&file_map, path)?;
         if magic != expected_magic {
-            return Err(Error::InvalidFormat(format!("{}: bad magic", path.display())));
+            return Err(Error::InvalidFormat(format!(
+                "{}: bad magic",
+                path.display()
+            )));
         }
-        let expected_len = usize::try_from(header.payload_length).map_err(|_| {
-            Error::InvalidFormat("payload length does not fit in usize".into())
-        })?;
+        let expected_len = usize::try_from(header.payload_length)
+            .map_err(|_| Error::InvalidFormat("payload length does not fit in usize".into()))?;
         if !expected_len.is_multiple_of(METAL_PAGE) {
             return Err(Error::InvalidFormat(
                 "payload length is not 16-KiB page aligned".into(),
             ));
         }
         if expected_len > isize::MAX as usize {
-            return Err(Error::InvalidFormat("payload length exceeds mappable size".into()));
+            return Err(Error::InvalidFormat(
+                "payload length exceeds mappable size".into(),
+            ));
         }
         validate_tensor_bounds(&header, expected_len)?;
 
@@ -1385,7 +1441,12 @@ impl MappedArtifact {
                     "payload length mismatch: file has {payload_len}, header says {expected_len}"
                 )));
             }
-            verify_sha256(&header.payload_sha256, &file_map[file_payload_start..], expected_len, "payload")?;
+            verify_sha256(
+                &header.payload_sha256,
+                &file_map[file_payload_start..],
+                expected_len,
+                "payload",
+            )?;
             (Arc::new(file_map), file_payload_start)
         };
 
@@ -1438,9 +1499,8 @@ impl MappedArtifact {
                 )));
             }
         };
-        let rows = u32::try_from(d.shape[0]).map_err(|_| {
-            Error::InvalidFormat(format!("tensor {name} rows do not fit in u32"))
-        })?;
+        let rows = u32::try_from(d.shape[0])
+            .map_err(|_| Error::InvalidFormat(format!("tensor {name} rows do not fit in u32")))?;
         let columns = u32::try_from(d.shape[1]).map_err(|_| {
             Error::InvalidFormat(format!("tensor {name} columns do not fit in u32"))
         })?;
@@ -1457,7 +1517,14 @@ impl MappedArtifact {
     /// Kernel operands of `handle` and whether it lives in the rotated basis.
     #[must_use]
     pub const fn matrix_at(&self, handle: MatrixHandle) -> (AnyMatrix<'_>, bool) {
-        let MatrixHandle { format, offset, aux_offset, rows, columns, rotated } = handle;
+        let MatrixHandle {
+            format,
+            offset,
+            aux_offset,
+            rows,
+            columns,
+            rotated,
+        } = handle;
         let buffer = &self.payload_buffer;
         let mat = match format {
             MatrixFormat::Int4 => AnyMatrix::Int4(Int4Matrix {
@@ -1476,7 +1543,12 @@ impl MappedArtifact {
                 rows,
                 columns,
             }),
-            MatrixFormat::Ptq1 => AnyMatrix::Ptq1(Ptq1Matrix { buffer, offset, rows, columns }),
+            MatrixFormat::Ptq1 => AnyMatrix::Ptq1(Ptq1Matrix {
+                buffer,
+                offset,
+                rows,
+                columns,
+            }),
             MatrixFormat::Int8 => AnyMatrix::Int8(Int8Matrix {
                 weights: buffer,
                 weights_offset: offset,
@@ -1485,7 +1557,12 @@ impl MappedArtifact {
                 rows,
                 columns,
             }),
-            MatrixFormat::Bf16 => AnyMatrix::Bf16(Bf16Matrix { buffer, offset, rows, columns }),
+            MatrixFormat::Bf16 => AnyMatrix::Bf16(Bf16Matrix {
+                buffer,
+                offset,
+                rows,
+                columns,
+            }),
         };
         (mat, rotated)
     }
@@ -1508,7 +1585,10 @@ impl MappedArtifact {
         drop(file);
         let (magic, header, file_payload_start) = parse_header(&file_map, path)?;
         if magic != expected_magic {
-            return Err(Error::InvalidFormat(format!("{}: bad magic", path.display())));
+            return Err(Error::InvalidFormat(format!(
+                "{}: bad magic",
+                path.display()
+            )));
         }
         let Some(region) = header.regions.get(region_name) else {
             // Backwards-compatible fallback when region is stored directly at top level.
@@ -1537,7 +1617,9 @@ impl MappedArtifact {
             regions: BTreeMap::new(),
         };
         let expected_len = usize::try_from(region.payload_length).map_err(|_| {
-            Error::InvalidFormat(format!("region {region_name} payload length does not fit in usize"))
+            Error::InvalidFormat(format!(
+                "region {region_name} payload length does not fit in usize"
+            ))
         })?;
         if !expected_len.is_multiple_of(METAL_PAGE) {
             return Err(Error::InvalidFormat(format!(
@@ -1551,10 +1633,14 @@ impl MappedArtifact {
         }
         validate_tensor_bounds(&region_header, expected_len)?;
         let body_offset = usize::try_from(region.body_offset).map_err(|_| {
-            Error::InvalidFormat(format!("region {region_name} body offset does not fit in usize"))
+            Error::InvalidFormat(format!(
+                "region {region_name} body offset does not fit in usize"
+            ))
         })?;
         let body_length = usize::try_from(region.body_length).map_err(|_| {
-            Error::InvalidFormat(format!("region {region_name} body length does not fit in usize"))
+            Error::InvalidFormat(format!(
+                "region {region_name} body length does not fit in usize"
+            ))
         })?;
         let body_start = file_payload_start.checked_add(body_offset).ok_or_else(|| {
             Error::InvalidFormat(format!("region {region_name} body offset overflows"))
@@ -1562,14 +1648,19 @@ impl MappedArtifact {
         let body_end = body_start.checked_add(body_length).ok_or_else(|| {
             Error::InvalidFormat(format!("region {region_name} body length overflows"))
         })?;
-        let body = file_map
-            .get(body_start..body_end)
-            .ok_or_else(|| Error::InvalidFormat(format!("region {region_name} body exceeds file")))?;
+        let body = file_map.get(body_start..body_end).ok_or_else(|| {
+            Error::InvalidFormat(format!("region {region_name} body exceeds file"))
+        })?;
 
         let (map, payload_start) = if region_header.compression.is_some() {
             let mut decoded = MmapMut::map_anon(expected_len)?;
             decode_payload(&region_header, body, &mut decoded)?;
-            verify_sha256(&region_header.payload_sha256, &decoded, expected_len, region_name)?;
+            verify_sha256(
+                &region_header.payload_sha256,
+                &decoded,
+                expected_len,
+                region_name,
+            )?;
             drop(file_map);
             (Arc::new(decoded.make_read_only()?), 0_usize)
         } else {
@@ -1578,7 +1669,12 @@ impl MappedArtifact {
                     "region {region_name} payload length mismatch"
                 )));
             }
-            verify_sha256(&region_header.payload_sha256, body, expected_len, region_name)?;
+            verify_sha256(
+                &region_header.payload_sha256,
+                body,
+                expected_len,
+                region_name,
+            )?;
             if body_start.is_multiple_of(METAL_PAGE) {
                 (Arc::new(file_map), body_start)
             } else {
@@ -1622,18 +1718,16 @@ impl MappedArtifact {
         if header.tokenizer_length == 0 {
             return Ok(None);
         }
-        let tokenizer_offset = usize::try_from(header.tokenizer_offset).map_err(|_| {
-            Error::InvalidFormat("tokenizer offset does not fit in usize".into())
-        })?;
-        let tokenizer_length = usize::try_from(header.tokenizer_length).map_err(|_| {
-            Error::InvalidFormat("tokenizer length does not fit in usize".into())
-        })?;
-        let start = file_payload_start.checked_add(tokenizer_offset).ok_or_else(|| {
-            Error::InvalidFormat("tokenizer offset overflows".into())
-        })?;
-        let end = start.checked_add(tokenizer_length).ok_or_else(|| {
-            Error::InvalidFormat("tokenizer length overflows".into())
-        })?;
+        let tokenizer_offset = usize::try_from(header.tokenizer_offset)
+            .map_err(|_| Error::InvalidFormat("tokenizer offset does not fit in usize".into()))?;
+        let tokenizer_length = usize::try_from(header.tokenizer_length)
+            .map_err(|_| Error::InvalidFormat("tokenizer length does not fit in usize".into()))?;
+        let start = file_payload_start
+            .checked_add(tokenizer_offset)
+            .ok_or_else(|| Error::InvalidFormat("tokenizer offset overflows".into()))?;
+        let end = start
+            .checked_add(tokenizer_length)
+            .ok_or_else(|| Error::InvalidFormat("tokenizer length overflows".into()))?;
         let bytes = file_map
             .get(start..end)
             .ok_or_else(|| Error::InvalidFormat("embedded tokenizer exceeds file".into()))?;
@@ -1651,7 +1745,6 @@ impl MappedArtifact {
         })?;
         Ok((&self.payload_buffer, d.offset, elements))
     }
-
 }
 
 /// One uncompressed region input for `write_yowie_artifact`.
@@ -1682,7 +1775,8 @@ pub fn write_yowie_artifact(
     for mut reg in regions {
         let rem = reg.payload.len() % METAL_PAGE;
         if rem != 0 {
-            reg.payload.resize(reg.payload.len() + (METAL_PAGE - rem), 0);
+            reg.payload
+                .resize(reg.payload.len() + (METAL_PAGE - rem), 0);
         }
         let payload_len = reg.payload.len() as u64;
         let sha_hex = hex(Sha256::digest(&reg.payload).as_slice());
@@ -1810,7 +1904,10 @@ pub fn write_synthetic_lm_artifact(path: &Path, compress: bool) -> crate::Result
         let offset = payload.len();
         let codes_len = rows * (cols / 2);
         payload.resize(offset + codes_len, 0x88);
-        for (idx, b) in payload[offset..offset + codes_len.min(16_384)].iter_mut().enumerate() {
+        for (idx, b) in payload[offset..offset + codes_len.min(16_384)]
+            .iter_mut()
+            .enumerate()
+        {
             *b = 0x70 | (((idx * 13 + cols) & 0x03) as u8);
         }
         align256(payload);
@@ -1888,14 +1985,29 @@ pub fn write_synthetic_lm_artifact(path: &Path, compress: bool) -> crate::Result
         WIDTH,
         false,
     );
-    if let Some(emb) = tensors.get("model.language_model.embed_tokens.weight").cloned() {
+    if let Some(emb) = tensors
+        .get("model.language_model.embed_tokens.weight")
+        .cloned()
+    {
         tensors.insert("lm_head.weight".into(), emb);
     }
-    add_f32(&mut payload, &mut tensors, "model.language_model.norm.weight", WIDTH, 1.0);
+    add_f32(
+        &mut payload,
+        &mut tensors,
+        "model.language_model.norm.weight",
+        WIDTH,
+        1.0,
+    );
 
     for layer in 0..LAYERS {
         let p = format!("model.language_model.layers.{layer}");
-        add_f32(&mut payload, &mut tensors, &format!("{p}.input_layernorm.weight"), WIDTH, 1.0);
+        add_f32(
+            &mut payload,
+            &mut tensors,
+            &format!("{p}.input_layernorm.weight"),
+            WIDTH,
+            1.0,
+        );
         add_f32(
             &mut payload,
             &mut tensors,
@@ -1903,26 +2015,137 @@ pub fn write_synthetic_lm_artifact(path: &Path, compress: bool) -> crate::Result
             WIDTH,
             1.0,
         );
-        add_int3(&mut payload, &mut tensors, &format!("{p}.mlp.gate_proj.weight"), FFN, WIDTH, false);
-        add_int3(&mut payload, &mut tensors, &format!("{p}.mlp.up_proj.weight"), FFN, WIDTH, false);
-        add_int3(&mut payload, &mut tensors, &format!("{p}.mlp.down_proj.weight"), WIDTH, FFN, false);
+        add_int3(
+            &mut payload,
+            &mut tensors,
+            &format!("{p}.mlp.gate_proj.weight"),
+            FFN,
+            WIDTH,
+            false,
+        );
+        add_int3(
+            &mut payload,
+            &mut tensors,
+            &format!("{p}.mlp.up_proj.weight"),
+            FFN,
+            WIDTH,
+            false,
+        );
+        add_int3(
+            &mut payload,
+            &mut tensors,
+            &format!("{p}.mlp.down_proj.weight"),
+            WIDTH,
+            FFN,
+            false,
+        );
         if layer % 4 == 3 {
-            add_int4(&mut payload, &mut tensors, &format!("{p}.self_attn.q_proj.weight"), 4096, WIDTH);
-            add_int4(&mut payload, &mut tensors, &format!("{p}.self_attn.k_proj.weight"), 512, WIDTH);
-            add_int4(&mut payload, &mut tensors, &format!("{p}.self_attn.v_proj.weight"), 512, WIDTH);
-            add_int4(&mut payload, &mut tensors, &format!("{p}.self_attn.o_proj.weight"), WIDTH, 2048);
-            add_f32(&mut payload, &mut tensors, &format!("{p}.self_attn.q_norm.weight"), 256, 1.0);
-            add_f32(&mut payload, &mut tensors, &format!("{p}.self_attn.k_norm.weight"), 256, 1.0);
+            add_int4(
+                &mut payload,
+                &mut tensors,
+                &format!("{p}.self_attn.q_proj.weight"),
+                4096,
+                WIDTH,
+            );
+            add_int4(
+                &mut payload,
+                &mut tensors,
+                &format!("{p}.self_attn.k_proj.weight"),
+                512,
+                WIDTH,
+            );
+            add_int4(
+                &mut payload,
+                &mut tensors,
+                &format!("{p}.self_attn.v_proj.weight"),
+                512,
+                WIDTH,
+            );
+            add_int4(
+                &mut payload,
+                &mut tensors,
+                &format!("{p}.self_attn.o_proj.weight"),
+                WIDTH,
+                2048,
+            );
+            add_f32(
+                &mut payload,
+                &mut tensors,
+                &format!("{p}.self_attn.q_norm.weight"),
+                256,
+                1.0,
+            );
+            add_f32(
+                &mut payload,
+                &mut tensors,
+                &format!("{p}.self_attn.k_norm.weight"),
+                256,
+                1.0,
+            );
         } else {
-            add_int4(&mut payload, &mut tensors, &format!("{p}.linear_attn.in_proj_qkv.weight"), 6144, WIDTH);
-            add_int4(&mut payload, &mut tensors, &format!("{p}.linear_attn.in_proj_z.weight"), 2048, WIDTH);
-            add_bf16(&mut payload, &mut tensors, &format!("{p}.linear_attn.in_proj_a.weight"), 16, WIDTH);
-            add_bf16(&mut payload, &mut tensors, &format!("{p}.linear_attn.in_proj_b.weight"), 16, WIDTH);
-            add_int4(&mut payload, &mut tensors, &format!("{p}.linear_attn.out_proj.weight"), WIDTH, 2048);
-            add_f32(&mut payload, &mut tensors, &format!("{p}.linear_attn.conv1d.weight"), 6144 * 4, 0.01);
-            add_f32(&mut payload, &mut tensors, &format!("{p}.linear_attn.A_log"), 16, -2.0);
-            add_f32(&mut payload, &mut tensors, &format!("{p}.linear_attn.dt_bias"), 16, -1.0);
-            add_f32(&mut payload, &mut tensors, &format!("{p}.linear_attn.norm.weight"), 128, 1.0);
+            add_int4(
+                &mut payload,
+                &mut tensors,
+                &format!("{p}.linear_attn.in_proj_qkv.weight"),
+                6144,
+                WIDTH,
+            );
+            add_int4(
+                &mut payload,
+                &mut tensors,
+                &format!("{p}.linear_attn.in_proj_z.weight"),
+                2048,
+                WIDTH,
+            );
+            add_bf16(
+                &mut payload,
+                &mut tensors,
+                &format!("{p}.linear_attn.in_proj_a.weight"),
+                16,
+                WIDTH,
+            );
+            add_bf16(
+                &mut payload,
+                &mut tensors,
+                &format!("{p}.linear_attn.in_proj_b.weight"),
+                16,
+                WIDTH,
+            );
+            add_int4(
+                &mut payload,
+                &mut tensors,
+                &format!("{p}.linear_attn.out_proj.weight"),
+                WIDTH,
+                2048,
+            );
+            add_f32(
+                &mut payload,
+                &mut tensors,
+                &format!("{p}.linear_attn.conv1d.weight"),
+                6144 * 4,
+                0.01,
+            );
+            add_f32(
+                &mut payload,
+                &mut tensors,
+                &format!("{p}.linear_attn.A_log"),
+                16,
+                -2.0,
+            );
+            add_f32(
+                &mut payload,
+                &mut tensors,
+                &format!("{p}.linear_attn.dt_bias"),
+                16,
+                -1.0,
+            );
+            add_f32(
+                &mut payload,
+                &mut tensors,
+                &format!("{p}.linear_attn.norm.weight"),
+                128,
+                1.0,
+            );
         }
     }
     write_yowie_artifact(

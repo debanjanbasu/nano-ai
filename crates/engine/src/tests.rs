@@ -7,7 +7,7 @@ use nano_metal::buffer::MetalBuffer;
 use nano_metal::context::MetalContext;
 use nano_metal::lora::{LoraKernels, LoraMatrix};
 use nano_metal::nvme_kv::{
-    PageCentroid, QSA_PAGE_TOKENS, QSA_SUBBLOCKS_PER_PAGE, QSA_SUBBLOCK_TOKENS, QsaNvmeKvStore,
+    PageCentroid, QSA_PAGE_TOKENS, QSA_SUBBLOCK_TOKENS, QSA_SUBBLOCKS_PER_PAGE, QsaNvmeKvStore,
 };
 use nano_metal::ops::{KvFormat, NanoOps};
 use nano_metal::projection::{AnyMatrix, Int3Matrix, ProjectionKernels, SignedHadamard512};
@@ -16,8 +16,8 @@ use nano_metal::shaders::ShaderLibrary;
 use crate::artifact::{
     MappedArtifact, PRGRN_MAGIC, RegionInput, TensorDescriptor, TensorDtype, byte_shuffle4_encode,
     col_delta_post_decode_in_place, col_delta_pre_encode_in_place, http_zstd_dict,
-    transpose_2d_bytes, unshuffle4_and_untranspose_2d, write_yowie_artifact,
-    write_synthetic_lm_artifact, zstd_compress_with_dict, zstd_decompress_with_dict,
+    transpose_2d_bytes, unshuffle4_and_untranspose_2d, write_synthetic_lm_artifact,
+    write_yowie_artifact, zstd_compress_with_dict, zstd_decompress_with_dict,
 };
 use crate::drafter::{detect_degenerate_cycle, lookup_ngram_draft_adaptive};
 use crate::lora::{DecisionHead, EmbeddingHead};
@@ -31,7 +31,9 @@ use crate::system_one::{
     SystemOneQuestion, SystemOneRequest, choice_confidence, prepare_request,
     render_systemone_lm_head, score_confidence, softmax_logits,
 };
-use crate::vision::{EncodedImage, IMAGE_TOKEN_ID, VISION_END_ID, VISION_START_ID, compute_mrope_positions};
+use crate::vision::{
+    EncodedImage, IMAGE_TOKEN_ID, VISION_END_ID, VISION_START_ID, compute_mrope_positions,
+};
 
 fn lcg(seed: &mut u64) -> f32 {
     *seed = seed
@@ -136,8 +138,14 @@ fn int3_g64_pack_dequant_gpu_decode_prefill_swiglu_and_embed_parity() {
         let sw_buf = MetalBuffer::empty(dev, tokens * rows * 4).unwrap();
 
         let mut batch = CommandBatch::new(&ctx).unwrap();
-        proj.matmul(&mut batch, AnyMatrix::Int3(mg), &x_buf, &y_buf, tokens as u32)
-            .unwrap();
+        proj.matmul(
+            &mut batch,
+            AnyMatrix::Int3(mg),
+            &x_buf,
+            &y_buf,
+            tokens as u32,
+        )
+        .unwrap();
         proj.matmul_swiglu(
             &mut batch,
             AnyMatrix::Int3(mg),
@@ -226,8 +234,14 @@ fn int3_g64_pack_dequant_gpu_decode_prefill_swiglu_and_embed_parity() {
         let out_a = MetalBuffer::empty(dev, tokens * ab_rows * 4).unwrap();
         let out_b = MetalBuffer::empty(dev, tokens * ab_rows * 4).unwrap();
         let mut batch = CommandBatch::new(&ctx).unwrap();
-        proj.matmul(&mut batch, AnyMatrix::Int4(m4g), &x_buf, &out_mv, tokens as u32)
-            .unwrap();
+        proj.matmul(
+            &mut batch,
+            AnyMatrix::Int4(m4g),
+            &x_buf,
+            &out_mv,
+            tokens as u32,
+        )
+        .unwrap();
         proj.matmul_swiglu(
             &mut batch,
             AnyMatrix::Int4(m4g),
@@ -262,11 +276,21 @@ fn int3_g64_pack_dequant_gpu_decode_prefill_swiglu_and_embed_parity() {
         for t in 0..tokens {
             let xt = MetalBuffer::from_slice(dev, &x[t * cols..(t + 1) * cols]).unwrap();
             let mut b1 = CommandBatch::new(&ctx).unwrap();
-            proj.matmul(&mut b1, AnyMatrix::Int4(m4g), &xt, &ref_mv, 1).unwrap();
-            proj.matmul_swiglu(&mut b1, AnyMatrix::Int4(m4g), AnyMatrix::Int4(m4u), &xt, &ref_sw, 1)
+            proj.matmul(&mut b1, AnyMatrix::Int4(m4g), &xt, &ref_mv, 1)
                 .unwrap();
-            proj.int4_matmul_gdn(&mut b1, m4g, m4u, ma, mb, &xt, &ref_q, &ref_z, &ref_a, &ref_b, 1)
-                .unwrap();
+            proj.matmul_swiglu(
+                &mut b1,
+                AnyMatrix::Int4(m4g),
+                AnyMatrix::Int4(m4u),
+                &xt,
+                &ref_sw,
+                1,
+            )
+            .unwrap();
+            proj.int4_matmul_gdn(
+                &mut b1, m4g, m4u, ma, mb, &xt, &ref_q, &ref_z, &ref_a, &ref_b, 1,
+            )
+            .unwrap();
             b1.commit_and_wait().unwrap();
             let got_mv = unsafe { &out_mv.as_slice::<f32>()[t * rows..(t + 1) * rows] };
             let got_sw = unsafe { &out_sw.as_slice::<f32>()[t * rows..(t + 1) * rows] };
@@ -280,12 +304,30 @@ fn int3_g64_pack_dequant_gpu_decode_prefill_swiglu_and_embed_parity() {
             let exp_z = unsafe { ref_z.as_slice::<f32>() };
             let exp_a = unsafe { ref_a.as_slice::<f32>() };
             let exp_b = unsafe { ref_b.as_slice::<f32>() };
-            assert!(max_abs_diff(got_mv, exp_mv) < 1e-4, "int4_mv_{tokens} t={t}");
-            assert!(max_abs_diff(got_sw, exp_sw) < 1e-4, "int4_mv_swiglu_{tokens} t={t}");
-            assert!(max_abs_diff(got_q, exp_q) < 1e-4, "int4_mv_gdn_{tokens} q t={t}");
-            assert!(max_abs_diff(got_z, exp_z) < 1e-4, "int4_mv_gdn_{tokens} z t={t}");
-            assert!(max_abs_diff(got_a, exp_a) < 1e-4, "int4_mv_gdn_{tokens} a t={t}");
-            assert!(max_abs_diff(got_b, exp_b) < 1e-4, "int4_mv_gdn_{tokens} b t={t}");
+            assert!(
+                max_abs_diff(got_mv, exp_mv) < 1e-4,
+                "int4_mv_{tokens} t={t}"
+            );
+            assert!(
+                max_abs_diff(got_sw, exp_sw) < 1e-4,
+                "int4_mv_swiglu_{tokens} t={t}"
+            );
+            assert!(
+                max_abs_diff(got_q, exp_q) < 1e-4,
+                "int4_mv_gdn_{tokens} q t={t}"
+            );
+            assert!(
+                max_abs_diff(got_z, exp_z) < 1e-4,
+                "int4_mv_gdn_{tokens} z t={t}"
+            );
+            assert!(
+                max_abs_diff(got_a, exp_a) < 1e-4,
+                "int4_mv_gdn_{tokens} a t={t}"
+            );
+            assert!(
+                max_abs_diff(got_b, exp_b) < 1e-4,
+                "int4_mv_gdn_{tokens} b t={t}"
+            );
         }
     }
 
@@ -317,7 +359,10 @@ fn int3_g64_pack_dequant_gpu_decode_prefill_swiglu_and_embed_parity() {
     for (ti, &id) in ids.iter().enumerate() {
         let r = id as usize;
         assert!(
-            max_abs_diff(&got_plain[ti * cols..(ti + 1) * cols], &deq_g[r * cols..(r + 1) * cols]) < 1e-4
+            max_abs_diff(
+                &got_plain[ti * cols..(ti + 1) * cols],
+                &deq_g[r * cols..(r + 1) * cols]
+            ) < 1e-4
         );
         let mut ref_r = dequantize_int3_g64_row(
             &cr[r * code_row_bytes..(r + 1) * code_row_bytes],
@@ -382,9 +427,15 @@ fn zstd_col_delta_int3_int4_and_three_region_artifact_roundtrip() {
 
     let orig = payload.clone();
     col_delta_pre_encode_in_place(&mut payload, &tensors);
-    assert_ne!(payload, orig, "pre-encode transform should rearrange bit-planes");
+    assert_ne!(
+        payload, orig,
+        "pre-encode transform should rearrange bit-planes"
+    );
     col_delta_post_decode_in_place(&mut payload, &tensors).unwrap();
-    assert_eq!(payload, orig, "col_delta INT3+INT4 round-trip must be 100% bit-exact");
+    assert_eq!(
+        payload, orig,
+        "col_delta INT3+INT4 round-trip must be 100% bit-exact"
+    );
 
     // Verify 3-region Zstd artifact with embedded tokenizer!
     let tmp = std::env::temp_dir().join(format!("yowie_region_test_{}.bin", std::process::id()));
@@ -420,7 +471,9 @@ fn zstd_col_delta_int3_int4_and_three_region_artifact_roundtrip() {
     assert!(MappedArtifact::has_region(&tmp, "vision").unwrap());
     assert!(!MappedArtifact::has_region(&tmp, "nonexistent").unwrap());
     assert_eq!(
-        MappedArtifact::read_embedded_tokenizer(&tmp).unwrap().as_deref(),
+        MappedArtifact::read_embedded_tokenizer(&tmp)
+            .unwrap()
+            .as_deref(),
         Some(tok_bytes.as_slice())
     );
 
@@ -449,11 +502,13 @@ fn tampered_tensor_length_and_payload_sha256_reject_artifact_open() {
         let mut w = Vec::new();
         let mut s = seed;
         for _ in 0..64 * 256 {
-            let bits = ((s.wrapping_mul(6_364_136_223_846_793_005)
+            let bits = ((s
+                .wrapping_mul(6_364_136_223_846_793_005)
                 .wrapping_add(1_442_695_040_888_963_407)
                 >> 40) as u32) as f32
                 / ((1_u32 << 24) as f32);
-            s = s.wrapping_mul(6_364_136_223_846_793_005)
+            s = s
+                .wrapping_mul(6_364_136_223_846_793_005)
                 .wrapping_add(1_442_695_040_888_963_407);
             w.push(bits * 0.5);
         }
@@ -536,7 +591,11 @@ fn tampered_tensor_length_and_payload_sha256_reject_artifact_open() {
         .parse()
         .unwrap();
     let bumped = (value + 1).to_string();
-    assert_eq!(bumped.len(), digits_end - digits_at, "same-width header patch");
+    assert_eq!(
+        bumped.len(),
+        digits_end - digits_at,
+        "same-width header patch"
+    );
     file_bytes[digits_at..digits_end].copy_from_slice(bumped.as_bytes());
     std::fs::write(&tmp, &file_bytes).unwrap();
     let Err(err) = MappedArtifact::open_region(&ctx, &tmp, PRGRN_MAGIC, "lm") else {
@@ -689,11 +748,19 @@ fn lt2_bridge_and_halt_gate_gpu_matches_cpu() {
     assert!(max_abs_diff(got_out, &ref_out) < 1e-5);
 
     let last = &ref_out[(tokens - 1) * dim..];
-    let rms = (last.iter().map(|v| v * v).sum::<f32>() / dim as f32 + 1e-6).sqrt().recip();
-    let dot: f32 = (0..dim).map(|d| last[d] * rms * h_norm[d] * h_w[d]).sum::<f32>() + h_b[0];
+    let rms = (last.iter().map(|v| v * v).sum::<f32>() / dim as f32 + 1e-6)
+        .sqrt()
+        .recip();
+    let dot: f32 = (0..dim)
+        .map(|d| last[d] * rms * h_norm[d] * h_w[d])
+        .sum::<f32>()
+        + h_b[0];
     let ref_prob = 1.0 / (1.0 + (-dot).exp());
     let got_prob = unsafe { b_prob.as_slice::<f32>()[0] };
-    assert!((got_prob - ref_prob).abs() < 1e-5, "halt prob {got_prob} vs {ref_prob}");
+    assert!(
+        (got_prob - ref_prob).abs() < 1e-5,
+        "halt prob {got_prob} vs {ref_prob}"
+    );
 }
 
 #[test]
@@ -714,10 +781,14 @@ fn lora_bf16_apply_decision_head_and_mrl_embedding_parity() {
     let a_f32: Vec<f32> = (0..rank * in_dim).map(|_| lcg(&mut seed) * 0.2).collect();
     let bt_f32: Vec<f32> = (0..rank * out_dim).map(|_| lcg(&mut seed) * 0.2).collect();
     let x: Vec<f32> = (0..tokens * in_dim).map(|_| lcg(&mut seed)).collect();
-    let y0: Vec<f32> = (0..tokens * out_dim).map(|_| lcg(&mut seed) * 0.5).collect();
+    let y0: Vec<f32> = (0..tokens * out_dim)
+        .map(|_| lcg(&mut seed) * 0.5)
+        .collect();
 
     let to_bf16 = |v: &[f32]| -> Vec<u16> {
-        v.iter().map(|&f| half::bf16::from_f32(f).to_bits()).collect()
+        v.iter()
+            .map(|&f| half::bf16::from_f32(f).to_bits())
+            .collect()
     };
     let a_bf = to_bf16(&a_f32);
     let bt_bf = to_bf16(&bt_f32);
@@ -846,13 +917,17 @@ fn qsa_nvme_kv_spill_centroid_and_dma_fetch_roundtrip() {
             let qi = c_i8.as_slice::<i8>();
             let sc = c_sc.as_slice::<f32>();
             for sb in 0..QSA_SUBBLOCKS_PER_PAGE {
-                c.blocks[sb].i8_vecs.copy_from_slice(&qi[sb * 512..(sb + 1) * 512]);
+                c.blocks[sb]
+                    .i8_vecs
+                    .copy_from_slice(&qi[sb * 512..(sb + 1) * 512]);
                 c.blocks[sb].scales[0] = sc[sb * 2];
                 c.blocks[sb].scales[1] = sc[sb * 2 + 1];
             }
         }
         store.set_page_centroid(0, p as u32, c);
-        store.spill_page(0, p as u32, &k_buf, &v_buf, slot, QSA_PAGE_TOKENS).unwrap();
+        store
+            .spill_page(0, p as u32, &k_buf, &v_buf, slot, QSA_PAGE_TOKENS)
+            .unwrap();
     }
     assert!(store.has_spilled());
 
@@ -883,7 +958,9 @@ fn qsa_nvme_kv_spill_centroid_and_dma_fetch_roundtrip() {
             };
         }
         store2.set_page_centroid(0, p, pc);
-        store2.spill_page(0, p, &k_buf, &v_buf, 0, QSA_PAGE_TOKENS).unwrap();
+        store2
+            .spill_page(0, p, &k_buf, &v_buf, 0, QSA_PAGE_TOKENS)
+            .unwrap();
     }
     let ranked = store2.select_top_k_pages(0, &q_needle, 64);
     assert!(
@@ -898,7 +975,9 @@ fn qsa_nvme_kv_spill_centroid_and_dma_fetch_roundtrip() {
 
     let mut dst_k = MetalBuffer::empty(dev, total_bytes).unwrap();
     let mut dst_v = MetalBuffer::empty(dev, total_bytes).unwrap();
-    let loaded = store.fetch_pages_into(0, &picked, &mut dst_k, &mut dst_v).unwrap();
+    let loaded = store
+        .fetch_pages_into(0, &picked, &mut dst_k, &mut dst_v)
+        .unwrap();
     assert_eq!(loaded, (num_pages * QSA_PAGE_TOKENS as usize) as u32);
     assert_eq!(unsafe { dst_k.as_slice::<u8>() }, k_raw.as_slice());
     assert_eq!(unsafe { dst_v.as_slice::<u8>() }, v_raw.as_slice());
@@ -1008,7 +1087,11 @@ fn synthetic_yowie_engine_prefill_decode_score_and_async_handle() {
     let mut eos_params = SamplingParams::greedy();
     eos_params.eos_tokens = vec![top_token];
     let rep = engine.generate_ids(&prompt, eos_params).unwrap();
-    assert_eq!(rep.token_ids.last(), Some(&top_token), "generation must end by EOS, not a token count");
+    assert_eq!(
+        rep.token_ids.last(),
+        Some(&top_token),
+        "generation must end by EOS, not a token count"
+    );
 
     // Verify KV format switch resizes buffers cleanly.
     engine.set_kv_format(KvFormat::Q8);
@@ -1034,7 +1117,11 @@ fn synthetic_yowie_engine_prefill_decode_score_and_async_handle() {
             .generate_ids(prompt, handle_params, None)
             .await
             .unwrap();
-        assert_eq!(r.token_ids.last(), Some(&top_token), "generation must end by EOS, not a token count");
+        assert_eq!(
+            r.token_ids.last(),
+            Some(&top_token),
+            "generation must end by EOS, not a token count"
+        );
     });
 
     // Verify 1M-context NVMe QSA overflow inside full 24-layer NanoEngine when prompt exceeds hot_kv_capacity!
@@ -1044,19 +1131,36 @@ fn synthetic_yowie_engine_prefill_decode_score_and_async_handle() {
     let mut nvme_eng = NanoEngine::open_with_profile(&path, nvme_prof).unwrap();
     assert!(!nvme_eng.nvme_spilled());
     let long_prompt: Vec<u32> = (0..192_u32).map(|i| 10 + (i % 50)).collect();
-    let nvme_top = nvme_eng.score_tokens(&long_prompt).unwrap().last().unwrap().top;
+    let nvme_top = nvme_eng
+        .score_tokens(&long_prompt)
+        .unwrap()
+        .last()
+        .unwrap()
+        .top;
     let mut nvme_params = SamplingParams::greedy();
     nvme_params.eos_tokens = vec![nvme_top];
     let nvme_rep = nvme_eng.generate_ids(&long_prompt, nvme_params).unwrap();
-    assert!(nvme_eng.nvme_spilled(), "prompt exceeding hot_kv_capacity must spill cold KV pages to NVMe");
-    assert_eq!(nvme_rep.token_ids.last(), Some(&nvme_top), "generation must end by EOS, not a token count");
+    assert!(
+        nvme_eng.nvme_spilled(),
+        "prompt exceeding hot_kv_capacity must spill cold KV pages to NVMe"
+    );
+    assert_eq!(
+        nvme_rep.token_ids.last(),
+        Some(&nvme_top),
+        "generation must end by EOS, not a token count"
+    );
 
     // Verify fused single-allocation `unshuffle4_and_untranspose_2d` matches reference bit-for-bit.
     for (rows, cols) in [(64_usize, 128_usize), (137, 251), (256, 512)] {
-        let raw: Vec<u8> = (0..rows * cols).map(|i| ((i * 131 + 17) & 0xFF) as u8).collect();
+        let raw: Vec<u8> = (0..rows * cols)
+            .map(|i| ((i * 131 + 17) & 0xFF) as u8)
+            .collect();
         let expected = transpose_2d_bytes(&byte_shuffle4_encode(&raw), rows, cols);
         let got = unshuffle4_and_untranspose_2d(&raw, rows, cols);
-        assert_eq!(got, expected, "fused unshuffle4+untranspose mismatch for {rows}x{cols}");
+        assert_eq!(
+            got, expected,
+            "fused unshuffle4+untranspose mismatch for {rows}x{cols}"
+        );
     }
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -1121,8 +1225,12 @@ fn mtp_pre_fc_concat_and_leviathan_rejection_sampling_invariants() {
     for r in 0..rows {
         let e = &emb_host[(r + emb_pad_rows) * dim..(r + emb_pad_rows + 1) * dim];
         let h = &hid_host[(r + hid_pad_rows) * dim..(r + hid_pad_rows + 1) * dim];
-        let e_inv = (e.iter().map(|&v| v * v).sum::<f32>() / (dim as f32) + eps).sqrt().recip();
-        let h_inv = (h.iter().map(|&v| v * v).sum::<f32>() / (dim as f32) + eps).sqrt().recip();
+        let e_inv = (e.iter().map(|&v| v * v).sum::<f32>() / (dim as f32) + eps)
+            .sqrt()
+            .recip();
+        let h_inv = (h.iter().map(|&v| v * v).sum::<f32>() / (dim as f32) + eps)
+            .sqrt()
+            .recip();
         let out_row = &got[r * 2 * dim..(r + 1) * 2 * dim];
         for i in 0..dim {
             let exp_e = e[i] * e_inv * emb_w[i];
@@ -1131,7 +1239,10 @@ fn mtp_pre_fc_concat_and_leviathan_rejection_sampling_invariants() {
             max_err = max_err.max((out_row[dim + i] - exp_h).abs());
         }
     }
-    assert!(max_err < 1e-4, "mc_mtp_pre_fc_concat max abs error {max_err} >= 1e-4");
+    assert!(
+        max_err < 1e-4,
+        "mc_mtp_pre_fc_concat max abs error {max_err} >= 1e-4"
+    );
 
     // 2. Exact Leviathan rejection sampling marginal invariance under temp=0.6, top_p=0.95, top_k=20.
     let cand = |token_id: u32, logit: f32| TopKCandidate { token_id, logit };
@@ -1166,7 +1277,8 @@ fn mtp_pre_fc_concat_and_leviathan_rejection_sampling_invariants() {
     let mut accepts = 0_usize;
     for _ in 0..trials {
         let (draft_res, q_dist) = sampler.sample_draft_with_dist(&draft_cands);
-        let (accepted, final_res) = sampler.verify_draft(draft_res.token_id, &q_dist, &target_cands);
+        let (accepted, final_res) =
+            sampler.verify_draft(draft_res.token_id, &q_dist, &target_cands);
         if accepted {
             accepts += 1;
         }
@@ -1216,7 +1328,9 @@ fn int8_matmul_mpp_and_ane_stage_int3_int8_parity() {
     for r in 0..rows {
         scales[r] = (r as f32).mul_add(0.0003, 0.005);
         for c in 0..cols {
-            let v = (((r * 131 + c * 37 + 19) % 251) as u8).cast_signed().wrapping_sub(125);
+            let v = (((r * 131 + c * 37 + 19) % 251) as u8)
+                .cast_signed()
+                .wrapping_sub(125);
             w_i8[r * cols + c] = v;
         }
     }

@@ -8,10 +8,10 @@ use std::path::Path;
 use std::task::Poll;
 
 use super::NanoEngine;
-use super::{GenerationReport, ScoredPrompt, ScorePrompt};
+use super::{GenerationReport, ScorePrompt, ScoredPrompt};
+use crate::Error;
 use crate::sampler::SamplingParams;
 use crate::system_one::{SystemOneRequest, SystemOneResponse};
-use crate::Error;
 
 async fn catch_unwind<F: Future>(future: F) -> std::thread::Result<F::Output> {
     let mut future = std::pin::pin!(future);
@@ -531,4 +531,3 @@ impl AsyncEngineHandle {
             .map_err(|_| Error::InvalidArgument("AsyncEngineHandle reply dropped".into()))?
     }
 }
-

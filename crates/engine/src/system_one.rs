@@ -212,15 +212,10 @@ pub(crate) fn prepare_request(
                     .as_ref()
                     .map_or_else(String::new, |v| render_json_content(v, 0));
                 let keys: Vec<String> = (0..criteria.len()).map(|i| i.to_string()).collect();
-                let options: Vec<String> = criteria
-                    .iter()
-                    .map(|v| render_json_content(v, 0))
-                    .collect();
-                let legend: BTreeMap<String, String> = keys
-                    .iter()
-                    .cloned()
-                    .zip(options.iter().cloned())
-                    .collect();
+                let options: Vec<String> =
+                    criteria.iter().map(|v| render_json_content(v, 0)).collect();
+                let legend: BTreeMap<String, String> =
+                    keys.iter().cloned().zip(options.iter().cloned()).collect();
                 prepared.push(PreparedQuestion {
                     id: qid.clone(),
                     kind: QuestionKind::Score,
@@ -455,11 +450,7 @@ pub(crate) fn build_answer(q: &PreparedQuestion, probs: &[f32]) -> SystemOneAnsw
             }
         }
         QuestionKind::Score => {
-            let expected: f64 = norm
-                .iter()
-                .enumerate()
-                .map(|(i, &pi)| i as f64 * pi)
-                .sum();
+            let expected: f64 = norm.iter().enumerate().map(|(i, &pi)| i as f64 * pi).sum();
             let dist: BTreeMap<String, f64> = q
                 .keys
                 .iter()

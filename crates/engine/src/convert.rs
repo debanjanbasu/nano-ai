@@ -134,7 +134,9 @@ impl SafetensorsFile {
                     Error::InvalidFormat(format!("safetensors tensor {k} shape product overflows"))
                 })?;
             if let Some(elem_size) = entry.dtype_bytes()
-                && elems.checked_mul(elem_size).is_none_or(|bytes| bytes > isize::MAX as usize)
+                && elems
+                    .checked_mul(elem_size)
+                    .is_none_or(|bytes| bytes > isize::MAX as usize)
             {
                 return Err(Error::InvalidFormat(format!(
                     "safetensors tensor {k} exceeds the addressable size limit"
@@ -168,12 +170,15 @@ impl SafetensorsFile {
             )));
         }
         let elem_size = e.dtype_bytes().ok_or_else(|| {
-            Error::InvalidFormat(format!("unsupported safetensors dtype {} for {name}", e.dtype))
+            Error::InvalidFormat(format!(
+                "unsupported safetensors dtype {} for {name}",
+                e.dtype
+            ))
         })?;
         let elems = checked_shape_elements(&e.shape, name)?;
-        let expected = elems.checked_mul(elem_size).ok_or_else(|| {
-            Error::InvalidFormat(format!("tensor {name} byte length overflows"))
-        })?;
+        let expected = elems
+            .checked_mul(elem_size)
+            .ok_or_else(|| Error::InvalidFormat(format!("tensor {name} byte length overflows")))?;
         if end - start != expected {
             return Err(Error::InvalidFormat(format!(
                 "tensor {name} byte length {} != shape product {} * dtype bytes",
@@ -263,27 +268,25 @@ fn checked_shape_elements(shape: &[usize], name: &str) -> crate::Result<usize> {
                 "tensor {name} has a zero-sized dimension"
             )));
         }
-        acc.checked_mul(d).ok_or_else(|| {
-            Error::InvalidFormat(format!("tensor {name} shape product overflows"))
-        })
+        acc.checked_mul(d)
+            .ok_or_else(|| Error::InvalidFormat(format!("tensor {name} shape product overflows")))
     })
 }
 
 /// Split a safetensors shape into `[rows, cols]`, flattening trailing dims.
 fn matrix_shape(shape: &[usize], name: &str) -> crate::Result<[usize; 2]> {
     let mut dims = shape.iter();
-    let rows = *dims.next().ok_or_else(|| {
-        Error::InvalidFormat(format!("tensor {name} has an empty shape"))
-    })?;
+    let rows = *dims
+        .next()
+        .ok_or_else(|| Error::InvalidFormat(format!("tensor {name} has an empty shape")))?;
     if rows == 0 || dims.clone().any(|&d| d == 0) {
         return Err(Error::InvalidFormat(format!(
             "tensor {name} has a zero-sized dimension"
         )));
     }
     let cols = dims.try_fold(1_usize, |acc, &d| {
-        acc.checked_mul(d).ok_or_else(|| {
-            Error::InvalidFormat(format!("tensor {name} shape product overflows"))
-        })
+        acc.checked_mul(d)
+            .ok_or_else(|| Error::InvalidFormat(format!("tensor {name} shape product overflows")))
     })?;
     Ok([rows, cols])
 }
@@ -293,15 +296,20 @@ fn matrix_shape(shape: &[usize], name: &str) -> crate::Result<[usize; 2]> {
 /// the directory (including symlinked files whose canonical path lands outside it).
 fn resolve_shard_path(dir: &Path, shard_file: &str) -> crate::Result<PathBuf> {
     let rel = Path::new(shard_file);
-    let safe = rel.components().all(|c| matches!(c, std::path::Component::Normal(_)));
+    let safe = rel
+        .components()
+        .all(|c| matches!(c, std::path::Component::Normal(_)));
     if !safe || rel.as_os_str().is_empty() {
         return Err(Error::InvalidFormat(format!(
             "unsafe shard path {shard_file:?} in safetensors index"
         )));
     }
-    let dir_canon = dir
-        .canonicalize()
-        .map_err(|e| Error::InvalidFormat(format!("cannot resolve model directory {}: {e}", dir.display())))?;
+    let dir_canon = dir.canonicalize().map_err(|e| {
+        Error::InvalidFormat(format!(
+            "cannot resolve model directory {}: {e}",
+            dir.display()
+        ))
+    })?;
     let candidate = dir_canon.join(rel);
     let resolved = candidate
         .canonicalize()
@@ -380,7 +388,10 @@ impl PeftLora {
     fn open(dir: &Path) -> crate::Result<Self> {
         let cfg_bytes = std::fs::read(dir.join("adapter_config.json"))?;
         let cfg: serde_json::Value = serde_json::from_slice(&cfg_bytes)?;
-        let rank = cfg.get("r").and_then(serde_json::Value::as_u64).unwrap_or(16) as u32;
+        let rank = cfg
+            .get("r")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(16) as u32;
         let alpha = cfg
             .get("lora_alpha")
             .and_then(serde_json::Value::as_f64)
@@ -392,7 +403,9 @@ impl PeftLora {
     /// Find `(A, B)` matching a base weight name such as
     /// `model.language_model.layers.0.mlp.gate_proj.weight`.
     fn find_ab(&self, base_weight_name: &str) -> Option<(String, String)> {
-        let stem = base_weight_name.strip_suffix(".weight").unwrap_or(base_weight_name);
+        let stem = base_weight_name
+            .strip_suffix(".weight")
+            .unwrap_or(base_weight_name);
         let suffix_after_lm = stem.strip_prefix("model.language_model.").unwrap_or(stem);
         let candidates = [
             format!("base_model.model.{stem}"),
@@ -798,7 +811,10 @@ pub fn convert_yowie_2b(opts: &ConvertOptions) -> crate::Result<ConvertSummary> 
                 let [rows, cols] = matrix_shape(&shape, name.as_str())?;
                 lm_builder.push_f32(name, [rows, cols], &w);
             }
-            for bf in ["linear_attn.in_proj_a.weight", "linear_attn.in_proj_b.weight"] {
+            for bf in [
+                "linear_attn.in_proj_a.weight",
+                "linear_attn.in_proj_b.weight",
+            ] {
                 lm_jobs.push(MatrixJob::Bf16(format!("{p}.{bf}")));
             }
             for proj in [
@@ -993,7 +1009,9 @@ pub fn convert_yowie_2b(opts: &ConvertOptions) -> crate::Result<ConvertSummary> 
         ];
         // When AWQ+GPTQ prequant is active, fold the exact AWQ input/output scales into System One
         // LoRA (`A *= s_in`, `B_up /= s_down`, `A_down *= s_down`) so `B @ A @ (x / s) == B @ A @ x`.
-        let dequant_pq_int4 = |pq: &SafetensorsFile, base_name: &str| -> crate::Result<Option<Vec<f32>>> {
+        let dequant_pq_int4 = |pq: &SafetensorsFile,
+                               base_name: &str|
+         -> crate::Result<Option<Vec<f32>>> {
             let ck = format!("{base_name}.codes");
             let gk = format!("{base_name}.groups");
             if !pq.entries.contains_key(&ck) || !pq.entries.contains_key(&gk) {
@@ -1031,7 +1049,8 @@ pub fn convert_yowie_2b(opts: &ConvertOptions) -> crate::Result<ConvertSummary> 
                 for g in 0..ng {
                     let g_off = (r * ng + g) * 4;
                     let sc = half::f16::from_le_bytes([groups[g_off], groups[g_off + 1]]).to_f32();
-                    let bs = half::f16::from_le_bytes([groups[g_off + 2], groups[g_off + 3]]).to_f32();
+                    let bs =
+                        half::f16::from_le_bytes([groups[g_off + 2], groups[g_off + 3]]).to_f32();
                     let c_base = r * (cols / 2) + g * 32;
                     let o_base = r * cols + g * 64;
                     for b in 0..32 {
@@ -1046,7 +1065,9 @@ pub fn convert_yowie_2b(opts: &ConvertOptions) -> crate::Result<ConvertSummary> 
         for layer in 0..LAYERS {
             let lp = format!("model.language_model.layers.{layer}");
             let (s_in, s_mlp, s_gdn, s_down) = if let Some(pq) = prequant.as_ref() {
-                let norm_scale = |suffix: &str, zero_centered: bool| -> crate::Result<Option<Vec<f32>>> {
+                let norm_scale = |suffix: &str,
+                                  zero_centered: bool|
+                 -> crate::Result<Option<Vec<f32>>> {
                     let k = format!("{lp}.{suffix}");
                     if !pq.entries.contains_key(&k) {
                         return Ok(None);
@@ -1153,7 +1174,9 @@ pub fn convert_yowie_2b(opts: &ConvertOptions) -> crate::Result<ConvertSummary> 
                     }
                     // Fold exact AWQ input scale into `A` columns (`x_awq = x / s`, so `A_awq = A * s`).
                     let in_scale: Option<&[f32]> = match target_name {
-                        "q_proj" | "k_proj" | "v_proj" | "in_proj_qkv" | "in_proj_z" => s_in.as_deref(),
+                        "q_proj" | "k_proj" | "v_proj" | "in_proj_qkv" | "in_proj_z" => {
+                            s_in.as_deref()
+                        }
                         "gate_proj" | "up_proj" => s_mlp.as_deref(),
                         "down_proj" => s_down.as_deref(),
                         "out_proj" => s_gdn.as_deref(),
@@ -1227,7 +1250,11 @@ pub fn convert_yowie_2b(opts: &ConvertOptions) -> crate::Result<ConvertSummary> 
         ));
         {
             let (b, _) = model.read_f32("model.visual.patch_embed.proj.bias")?;
-            vis_builder.push_f32("model.visual.patch_embed.proj.bias".into(), [b.len(), 1], &b);
+            vis_builder.push_f32(
+                "model.visual.patch_embed.proj.bias".into(),
+                [b.len(), 1],
+                &b,
+            );
             let (pe, pe_sh) = model.read_f32("model.visual.pos_embed.weight")?;
             let pe_shape = matrix_shape(&pe_sh, "model.visual.pos_embed.weight")?;
             vis_builder.push_bf16("model.visual.pos_embed.weight".into(), pe_shape, &pe);

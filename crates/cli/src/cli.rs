@@ -352,8 +352,7 @@ pub async fn run_chat(args: &[String]) -> nano_engine::Result<()> {
                 }
             };
             let report = if let Some(bytes) = img_bytes.as_deref() {
-                engine
-                    .generate_multimodal_streaming(bytes, &prompt, params, on_piece)?
+                engine.generate_multimodal_streaming(bytes, &prompt, params, on_piece)?
             } else {
                 let formatted = NanoEngine::format_chat_prompt(&prompt);
                 let ids = engine.encode_text(&formatted)?;

@@ -162,15 +162,15 @@ fn read_tensor_as_f32(artifact: &MappedArtifact, name: &str) -> crate::Result<Ve
         _ => {
             return Err(Error::InvalidFormat(format!(
                 "aux tensor {name} must be F32 or BF16"
-            )))
+            )));
         }
     };
     let n = d.shape[0].checked_mul(d.shape[1]).ok_or_else(|| {
         Error::InvalidFormat(format!("aux tensor {name} shape product overflows"))
     })?;
-    let expected_bytes = n.checked_mul(elem_size).ok_or_else(|| {
-        Error::InvalidFormat(format!("aux tensor {name} byte size overflows"))
-    })?;
+    let expected_bytes = n
+        .checked_mul(elem_size)
+        .ok_or_else(|| Error::InvalidFormat(format!("aux tensor {name} byte size overflows")))?;
     let end = d
         .offset
         .checked_add(d.length)
@@ -181,7 +181,9 @@ fn read_tensor_as_f32(artifact: &MappedArtifact, name: &str) -> crate::Result<Ve
             .payload_buffer
             .as_slice::<u8>()
             .get(d.offset..end)
-            .ok_or_else(|| Error::InvalidFormat(format!("aux tensor {name} out of payload bounds")))?
+            .ok_or_else(|| {
+                Error::InvalidFormat(format!("aux tensor {name} out of payload bounds"))
+            })?
     };
     if bytes.len() != expected_bytes {
         return Err(Error::InvalidFormat(format!(
@@ -249,9 +251,8 @@ impl LoraAdapter {
             .get("rank")
             .and_then(serde_json::Value::as_u64)
             .unwrap_or(16);
-        let rank = u32::try_from(explicit_rank).map_err(|_| {
-            Error::InvalidFormat("LoRA rank does not fit in u32".into())
-        })?;
+        let rank = u32::try_from(explicit_rank)
+            .map_err(|_| Error::InvalidFormat("LoRA rank does not fit in u32".into()))?;
         let alpha = lora_cfg
             .get("alpha")
             .and_then(serde_json::Value::as_f64)
@@ -279,7 +280,9 @@ impl LoraAdapter {
                 crate::artifact::validate_tensor_descriptor(&a_name, a_td)?;
                 crate::artifact::validate_tensor_descriptor(&b_name, b_td)?;
                 if a_td.dtype != TensorDtype::Bf16 || b_td.dtype != TensorDtype::Bf16 {
-                    return Err(Error::InvalidFormat(format!("{a_name}/{b_name} must be bf16")));
+                    return Err(Error::InvalidFormat(format!(
+                        "{a_name}/{b_name} must be bf16"
+                    )));
                 }
                 let fit_u32 = |v: usize, what: &str, td_name: &str| -> crate::Result<u32> {
                     u32::try_from(v).map_err(|_| {
@@ -418,9 +421,9 @@ impl LoraAdapter {
                 )));
             }
             let w = read_tensor_as_f32(&artifact, "unimodel.embedding_head.weight")?;
-            let expected = WIDTH.checked_mul(WIDTH).ok_or_else(|| {
-                Error::InvalidFormat("embedding head size overflows".to_owned())
-            })?;
+            let expected = WIDTH
+                .checked_mul(WIDTH)
+                .ok_or_else(|| Error::InvalidFormat("embedding head size overflows".to_owned()))?;
             if w.len() != expected {
                 return Err(Error::InvalidFormat(format!(
                     "unimodel.embedding_head.weight holds {} elements, expected {expected} \
@@ -482,7 +485,6 @@ impl LoraAdapter {
             scale: slot.scale,
         })
     }
-
 }
 
 fn fingerprint_from_hex(sha_hex: &str) -> u64 {

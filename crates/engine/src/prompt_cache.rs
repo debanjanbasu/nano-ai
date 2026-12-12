@@ -70,7 +70,12 @@ struct SendBuffer(MetalBuffer);
 unsafe impl Send for SendBuffer {}
 
 enum Job {
-    Write { name: String, header: Header, buffers: Vec<SendBuffer>, bytes: u64 },
+    Write {
+        name: String,
+        header: Header,
+        buffers: Vec<SendBuffer>,
+        bytes: u64,
+    },
     Touch(PathBuf),
 }
 
@@ -94,7 +99,11 @@ fn token_name(tokens: &[u32]) -> String {
 /// Bytes a section occupies in the file: a whole number of (at least one) Metal pages.
 const fn padded(len: usize) -> usize {
     let pages = len.div_ceil(METAL_PAGE);
-    if pages == 0 { METAL_PAGE } else { pages * METAL_PAGE }
+    if pages == 0 {
+        METAL_PAGE
+    } else {
+        pages * METAL_PAGE
+    }
 }
 
 /// Parse magic + header; returns it with the file offset of the first section.
@@ -111,12 +120,23 @@ fn read_header(mut reader: impl Read) -> Option<(Header, usize)> {
     }
     let mut json = vec![0_u8; len];
     reader.read_exact(&mut json).ok()?;
-    Some((serde_json::from_slice(&json).ok()?, (16 + len).next_multiple_of(METAL_PAGE)))
+    Some((
+        serde_json::from_slice(&json).ok()?,
+        (16 + len).next_multiple_of(METAL_PAGE),
+    ))
 }
 
 /// Sanity of a header against its file name, this cache's KV format and the file length.
-fn header_ok(header: &Header, name: &str, kv_format: KvFormat, data_start: usize, file_len: u64) -> bool {
-    let Ok(file_len) = usize::try_from(file_len) else { return false };
+fn header_ok(
+    header: &Header,
+    name: &str,
+    kv_format: KvFormat,
+    data_start: usize,
+    file_len: u64,
+) -> bool {
+    let Ok(file_len) = usize::try_from(file_len) else {
+        return false;
+    };
     name == token_name(&header.tokens)
         && header.kv_format == kv_format.code()
         && header.reserved_meta <= header.tokens.len()
@@ -152,7 +172,12 @@ fn evict(entries: &mut Vec<Entry>, dir: &Path, budget: u64) {
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[expect(unsafe_code)]
-fn write_file(dir: &Path, name: &str, header: &Header, buffers: &[SendBuffer]) -> std::io::Result<u64> {
+fn write_file(
+    dir: &Path,
+    name: &str,
+    header: &Header,
+    buffers: &[SendBuffer],
+) -> std::io::Result<u64> {
     let json = serde_json::to_vec(header)?;
     let data_start = (16 + json.len()).next_multiple_of(METAL_PAGE);
     let tmp = dir.join(format!(
@@ -245,16 +270,23 @@ impl DiskCache {
 
         let (jobs, rx) = sync_channel::<Job>(MAX_PENDING_WRITES);
         let pending = Arc::new(AtomicU64::new(0));
-        let (writer_dir, writer_entries, writer_pending) = (dir.clone(), Arc::clone(&entries), Arc::clone(&pending));
+        let (writer_dir, writer_entries, writer_pending) =
+            (dir.clone(), Arc::clone(&entries), Arc::clone(&pending));
         let writer = std::thread::Builder::new()
             .name("prompt-cache-writer".into())
             .spawn(move || {
                 for job in rx {
                     match job {
                         Job::Touch(path) => {
-                            let _ = File::open(&path).and_then(|f| f.set_modified(SystemTime::now()));
+                            let _ =
+                                File::open(&path).and_then(|f| f.set_modified(SystemTime::now()));
                         }
-                        Job::Write { name, header, buffers, bytes } => {
+                        Job::Write {
+                            name,
+                            header,
+                            buffers,
+                            bytes,
+                        } => {
                             let written = write_file(&writer_dir, &name, &header, &buffers);
                             drop(buffers);
                             writer_pending.fetch_sub(bytes, Ordering::Relaxed);
@@ -355,11 +387,20 @@ impl DiskCache {
         };
         let buffers = buffers.into_iter().map(|(b, _)| SendBuffer(b)).collect();
         // Queued writes pin at most one budget of RAM; beyond that the write is dropped.
-        let reserved = self.pending.try_update(Ordering::Relaxed, Ordering::Relaxed, |p| {
-            (p + bytes <= self.budget).then_some(p + bytes)
-        });
+        let reserved = self
+            .pending
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |p| {
+                (p + bytes <= self.budget).then_some(p + bytes)
+            });
         if let (Some(jobs), Ok(_)) = (&self.jobs, reserved)
-            && jobs.try_send(Job::Write { name, header, buffers, bytes }).is_err()
+            && jobs
+                .try_send(Job::Write {
+                    name,
+                    header,
+                    buffers,
+                    bytes,
+                })
+                .is_err()
         {
             self.pending.fetch_sub(bytes, Ordering::Relaxed);
         }
@@ -397,7 +438,9 @@ impl DiskCache {
             let (name, len) = lock(&self.entries)
                 .iter()
                 .filter(|e| {
-                    e.tokens.len() > floor && e.tokens.len() <= max_len && prompt.starts_with(&e.tokens)
+                    e.tokens.len() > floor
+                        && e.tokens.len() <= max_len
+                        && prompt.starts_with(&e.tokens)
                 })
                 .max_by_key(|e| e.tokens.len())
                 .map(|e| (e.name.clone(), e.tokens.len()))?;
@@ -410,14 +453,24 @@ impl DiskCache {
     }
 
     #[expect(unsafe_code)]
-    fn map_file(&self, ctx: &MetalContext, name: &str, len: usize, expected: &[usize]) -> Option<Loaded> {
+    fn map_file(
+        &self,
+        ctx: &MetalContext,
+        name: &str,
+        len: usize,
+        expected: &[usize],
+    ) -> Option<Loaded> {
         let file = File::open(self.dir.join(name)).ok()?;
         // SAFETY: files are only ever replaced by rename, never modified in place.
         let map = Arc::new(unsafe { Mmap::map(&file) }.ok()?);
         let (header, start) = read_header(&map[..])?;
         if !header_ok(&header, name, self.kv_format, start, map.len() as u64)
             || header.tokens.len() != len
-            || !header.sections.iter().map(|s| s[1]).eq(expected.iter().copied())
+            || !header
+                .sections
+                .iter()
+                .map(|s| s[1])
+                .eq(expected.iter().copied())
         {
             return None;
         }
@@ -430,8 +483,15 @@ impl DiskCache {
             .map(|&[offset, len]| {
                 let ptr = NonNull::new(map[start + offset..].as_ptr().cast_mut())?;
                 // SAFETY: `header_ok` bounds-checked the page-aligned range; `owner` keeps it mapped.
-                unsafe { MetalBuffer::from_bytes_no_copy(ctx.device(), ptr, padded(len), Arc::clone(&owner)) }
-                    .ok()
+                unsafe {
+                    MetalBuffer::from_bytes_no_copy(
+                        ctx.device(),
+                        ptr,
+                        padded(len),
+                        Arc::clone(&owner),
+                    )
+                }
+                .ok()
             })
             .collect::<Option<Vec<_>>>()?;
         Some(Loaded { header, buffers })
@@ -486,8 +546,10 @@ mod tests {
         evict(&mut entries, &dir, 100);
         let (pinned_exists, unpinned_exists) =
             (dir.join("pinned").exists(), dir.join("unpinned").exists());
-        let remaining: Vec<(&str, bool)> =
-            entries.iter().map(|e| (e.name.as_str(), e.pinned)).collect();
+        let remaining: Vec<(&str, bool)> = entries
+            .iter()
+            .map(|e| (e.name.as_str(), e.pinned))
+            .collect();
         let _ = fs::remove_dir_all(&dir);
         assert!(pinned_exists);
         assert!(!unpinned_exists);

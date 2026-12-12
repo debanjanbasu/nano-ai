@@ -69,7 +69,13 @@ fn main() {
             );
             let air_path = out_dir.join(shader.replace(".metal", ".air"));
             let mut command = xcrun();
-            command.args(["metal", "-c", "-std=metal4.1", "-O3", "-fmetal-math-mode=relaxed"]);
+            command.args([
+                "metal",
+                "-c",
+                "-std=metal4.1",
+                "-O3",
+                "-fmetal-math-mode=relaxed",
+            ]);
             command.args(&min_os);
             if record_sources {
                 command.arg("-frecord-sources");
