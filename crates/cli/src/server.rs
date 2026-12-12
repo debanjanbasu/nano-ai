@@ -376,9 +376,7 @@ fn inline_image_urls(v: &serde_json::Value) -> Result<Vec<String>, &'static str>
         out.push(url.to_owned());
     }
     if let Some(images) = v.get("images") {
-        let arr = images
-            .as_array()
-            .ok_or("`images` must be an array")?;
+        let arr = images.as_array().ok_or("`images` must be an array")?;
         for item in arr {
             let url = item
                 .as_str()
@@ -387,6 +385,24 @@ fn inline_image_urls(v: &serde_json::Value) -> Result<Vec<String>, &'static str>
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+/// Pull inline base64 images out of a request body's `image` / `images` fields.
+fn extract_inline_images(v: &serde_json::Value) -> Result<Vec<Vec<u8>>, &'static str> {
+    inline_image_urls(v)?
+        .iter()
+        .map(|u| extract_data_uri_image(u))
+        .collect()
+}
+
+/// Async twin of `extract_inline_images`: the base64 decode runs on the blocking
+/// pool so a large inline image never stalls the async runtime's workers.
+async fn decode_inline_images_async(v: &serde_json::Value) -> Result<Vec<Vec<u8>>, &'static str> {
+    let urls = inline_image_urls(v)?;
+    tokio::task::spawn_blocking(move || urls.iter().map(|u| extract_data_uri_image(u)).collect())
+        .await
+        .unwrap_or(Err("image decode task failed"))
 }
 
 fn nonneg_int(v: &serde_json::Value) -> Option<u64> {
@@ -488,8 +504,7 @@ fn parse_chat_body(body: &[u8]) -> Result<ChatInput, &'static str> {
         params.top_p = p as f32;
     }
     if let Some(kv) = v.get("top_k") {
-        params.top_k = nonneg_int(kv)
-            .ok_or("`top_k` must be a non-negative integer")? as usize;
+        params.top_k = nonneg_int(kv).ok_or("`top_k` must be a non-negative integer")? as usize;
     }
     if let Some(mv) = v.get("min_p") {
         let p = mv
@@ -685,10 +700,7 @@ fn parse_embedding_input(v: &serde_json::Value) -> Result<String, &'static str> 
 
 /// Handle one request; returns whether the connection may stay open
 /// afterwards (streaming chat responses always close it).
-async fn handle_request<
-    S: tokio::io::AsyncWrite + Unpin,
-    R: tokio::io::AsyncBufRead + Unpin,
->(
+async fn handle_request<S: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncBufRead + Unpin>(
     stream: &mut S,
     reader: &mut R,
     req: &HttpRequest,
@@ -781,7 +793,12 @@ async fn handle_request<
                 let gen_task = tokio::spawn(async move {
                     if let Some(img) = input.image_bytes {
                         gen_handle
-                            .generate_multimodal(img, input.formatted_prompt, input.params, Some(piece_tx))
+                            .generate_multimodal(
+                                img,
+                                input.formatted_prompt,
+                                input.params,
+                                Some(piece_tx),
+                            )
                             .await
                     } else {
                         gen_handle
@@ -794,8 +811,7 @@ async fn handle_request<
                 while let Some(piece) = piece_rx.recv().await {
                     let (emit, hit) = scanner.feed(&piece);
                     if !emit.is_empty() {
-                        let chunk =
-                            format_sse_chunk(&serde_json::json!({"content": emit}), None);
+                        let chunk = format_sse_chunk(&serde_json::json!({"content": emit}), None);
                         if stream.write_all(chunk.as_bytes()).await.is_err() {
                             gen_task.abort();
                             return false;
@@ -811,8 +827,7 @@ async fn handle_request<
                 if !hit_stop {
                     let tail = scanner.finish();
                     if !tail.is_empty() {
-                        let chunk =
-                            format_sse_chunk(&serde_json::json!({"content": tail}), None);
+                        let chunk = format_sse_chunk(&serde_json::json!({"content": tail}), None);
                         if stream.write_all(chunk.as_bytes()).await.is_err() {
                             gen_task.abort();
                             return false;
@@ -833,7 +848,9 @@ async fn handle_request<
                         Ok(Err(e)) => Some(engine_error_body(&e).1),
                         Err(e) => {
                             eprintln!("chat completion failed: {e}");
-                            Some(serde_json::json!({"error": {"message": "internal engine error", "type": "server_error"}}))
+                            Some(
+                                serde_json::json!({"error": {"message": "internal engine error", "type": "server_error"}}),
+                            )
                         }
                     }
                 };
@@ -855,101 +872,107 @@ async fn handle_request<
                 let _ = stream.flush().await;
                 return false;
             }
-                // Drain pieces like streaming so a stop sequence is caught
-                // mid-generation; dropping `piece_rx` stops the engine,
-                // which still returns its GenerationReport. While draining,
-                // also watch the read side: if the client disconnects
-                // (EOF), abort generation instead of burning it to the end.
-                let stops = input.stops.clone();
-                let (piece_tx, mut piece_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-                let gen_handle = handle.clone();
-                let gen_task = tokio::spawn(async move {
-                    if let Some(img) = input.image_bytes {
-                        gen_handle
-                            .generate_multimodal(img, input.formatted_prompt, input.params, Some(piece_tx))
-                            .await
-                    } else {
-                        gen_handle
-                            .generate_text(input.formatted_prompt, input.params, Some(piece_tx))
-                            .await
-                    }
-                });
-                let mut scanner = StopScanner::new(stops.clone());
-                let mut probe = true;
-                let mut disconnected = false;
-                loop {
-                    let drain = if probe {
-                        tokio::select! {
-                            biased;
-                            piece = piece_rx.recv() => piece.map_or(Drain::Closed, Drain::Piece),
-                            res = reader.fill_buf() => res.map_or(Drain::Gone, |buf| {
-                                if buf.is_empty() {
-                                    Drain::Gone
-                                } else {
-                                    Drain::Data
-                                }
-                            }),
-                        }
-                    } else {
-                        piece_rx.recv().await.map_or(Drain::Closed, Drain::Piece)
-                    };
-                    match drain {
-                        Drain::Piece(piece) => {
-                            let (_, hit) = scanner.feed(&piece);
-                            if hit {
-                                break;
+            // Drain pieces like streaming so a stop sequence is caught
+            // mid-generation; dropping `piece_rx` stops the engine,
+            // which still returns its GenerationReport. While draining,
+            // also watch the read side: if the client disconnects
+            // (EOF), abort generation instead of burning it to the end.
+            let stops = input.stops.clone();
+            let (piece_tx, mut piece_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+            let gen_handle = handle.clone();
+            let gen_task = tokio::spawn(async move {
+                if let Some(img) = input.image_bytes {
+                    gen_handle
+                        .generate_multimodal(
+                            img,
+                            input.formatted_prompt,
+                            input.params,
+                            Some(piece_tx),
+                        )
+                        .await
+                } else {
+                    gen_handle
+                        .generate_text(input.formatted_prompt, input.params, Some(piece_tx))
+                        .await
+                }
+            });
+            let mut scanner = StopScanner::new(stops.clone());
+            let mut probe = true;
+            let mut disconnected = false;
+            loop {
+                let drain = if probe {
+                    tokio::select! {
+                        biased;
+                        piece = piece_rx.recv() => piece.map_or(Drain::Closed, Drain::Piece),
+                        res = reader.fill_buf() => res.map_or(Drain::Gone, |buf| {
+                            if buf.is_empty() {
+                                Drain::Gone
+                            } else {
+                                Drain::Data
                             }
-                        }
-                        Drain::Data => probe = false,
-                        Drain::Closed => break,
-                        Drain::Gone => {
-                            disconnected = true;
+                        }),
+                    }
+                } else {
+                    piece_rx.recv().await.map_or(Drain::Closed, Drain::Piece)
+                };
+                match drain {
+                    Drain::Piece(piece) => {
+                        let (_, hit) = scanner.feed(&piece);
+                        if hit {
                             break;
                         }
                     }
-                }
-                if disconnected {
-                    gen_task.abort();
-                    return false;
-                }
-                drop(piece_rx);
-                match gen_task.await {
-                    Ok(Ok(rep)) => {
-                        let (content, hit_stop) = trim_stops(&rep.text, &stops);
-                        let finish =
-                            if !hit_stop && rep.prompt_tokens + rep.generated_tokens >= MAX_CONTEXT_TOKENS {
-                                "length"
-                            } else {
-                                "stop"
-                            };
-                        let body = build_chat_json(&content, &rep, finish);
-                        if write_json_response(
-                            stream,
-                            "200 OK",
-                            &body,
-                            &req.accept_encoding,
-                            req.keep_alive,
-                        )
-                        .await
-                        .is_err()
-                        {
-                            return false;
-                        }
+                    Drain::Data => probe = false,
+                    Drain::Closed => break,
+                    Drain::Gone => {
+                        disconnected = true;
+                        break;
                     }
-                    Ok(Err(e)) => {
-                        let (status, body) = engine_error_body(&e);
-                        let _ = write_json_response(
-                            stream,
-                            status,
-                            &body,
-                            &req.accept_encoding,
-                            req.keep_alive,
-                        )
-                        .await;
+                }
+            }
+            if disconnected {
+                gen_task.abort();
+                return false;
+            }
+            drop(piece_rx);
+            match gen_task.await {
+                Ok(Ok(rep)) => {
+                    let (content, hit_stop) = trim_stops(&rep.text, &stops);
+                    let finish = if !hit_stop
+                        && rep.prompt_tokens + rep.generated_tokens >= MAX_CONTEXT_TOKENS
+                    {
+                        "length"
+                    } else {
+                        "stop"
+                    };
+                    let body = build_chat_json(&content, &rep, finish);
+                    if write_json_response(
+                        stream,
+                        "200 OK",
+                        &body,
+                        &req.accept_encoding,
+                        req.keep_alive,
+                    )
+                    .await
+                    .is_err()
+                    {
+                        return false;
                     }
-                    Err(e) => {
-                        eprintln!("chat completion failed: {e}");
-                        let _ = write_json_response(
+                }
+                Ok(Err(e)) => {
+                    let (status, body) = engine_error_body(&e);
+                    let _ = write_json_response(
+                        stream,
+                        status,
+                        &body,
+                        &req.accept_encoding,
+                        req.keep_alive,
+                    )
+                    .await;
+                }
+                Err(e) => {
+                    eprintln!("chat completion failed: {e}");
+                    let _ = write_json_response(
                             stream,
                             "500 Internal Server Error",
                             &serde_json::json!({"error": {"message": "internal engine error", "type": "server_error"}}),
@@ -957,8 +980,8 @@ async fn handle_request<
                             req.keep_alive,
                         )
                         .await;
-                    }
                 }
+            }
         }
         ("POST", "/v1/systemone") => {
             let mut s1_req: SystemOneRequest = match serde_json::from_slice(&req.body) {
@@ -987,7 +1010,7 @@ async fn handle_request<
                             req.keep_alive,
                         )
                         .await;
-                    return req.keep_alive;
+                        return req.keep_alive;
                     }
                 }
             }
@@ -1015,7 +1038,7 @@ async fn handle_request<
                     req.keep_alive,
                 )
                 .await;
-                    return req.keep_alive;
+                return req.keep_alive;
             };
             let dim = match parse_dimensions(&v) {
                 Ok(d) => d,
@@ -1424,12 +1447,14 @@ mod tests {
         assert!(!is_allowed_origin("https://example.com"));
         assert!(!is_allowed_origin("http://192.168.1.1:8080"));
         assert!(!is_allowed_origin("null"));
-        assert!(validate_host_origin(
-            "HTTP/1.1",
-            Some("127.0.0.1:8080"),
-            Some("http://localhost:8080")
-        )
-        .is_ok());
+        assert!(
+            validate_host_origin(
+                "HTTP/1.1",
+                Some("127.0.0.1:8080"),
+                Some("http://localhost:8080")
+            )
+            .is_ok()
+        );
         assert!(validate_host_origin("HTTP/1.0", None, None).is_ok());
         assert!(matches!(
             validate_host_origin("HTTP/1.1", None, None),
