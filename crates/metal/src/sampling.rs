@@ -94,24 +94,22 @@ impl SamplingKernels {
     }
 
     #[expect(unsafe_code)]
-    pub fn encode_repetition_penalty(
+    /// Copy+sort `history_counts` into the rep buffer once; returns the entry count when a
+    /// penalty bundle is active. Multi-row callers (MTP chain) prepare once and reuse the
+    /// sorted buffer for every row instead of re-copying/re-sorting per row.
+    pub fn prepare_repetition_penalty(
         &mut self,
-        batch: &mut CommandBatch,
-        logits: &MetalBuffer,
-        logits_offset: usize,
         history_counts: &[[u32; 2]],
-        vocab: usize,
-        rows: usize,
         penalty: f32,
         frequency_penalty: f32,
         presence_penalty: f32,
-    ) {
+    ) -> Option<usize> {
         if history_counts.is_empty()
             || ((penalty - 1.0).abs() <= 1e-4
                 && frequency_penalty.abs() <= 1e-5
                 && presence_penalty.abs() <= 1e-5)
         {
-            return;
+            return None;
         }
         let len = history_counts.len().min(4096);
         unsafe {
@@ -122,6 +120,23 @@ impl SamplingKernels {
                 (tagged & 0x00FF_FFFF, tagged >> 24 != 0xFF, tagged)
             });
         }
+        Some(len)
+    }
+
+    /// Dispatch the rep-penalty kernel over a buffer prepared by
+    /// `prepare_repetition_penalty` (`len` from that call).
+    pub fn encode_repetition_penalty_prepped(
+        &mut self,
+        batch: &mut CommandBatch,
+        logits: &MetalBuffer,
+        logits_offset: usize,
+        len: usize,
+        vocab: usize,
+        rows: usize,
+        penalty: f32,
+        frequency_penalty: f32,
+        presence_penalty: f32,
+    ) {
         let len_u32 = len as u32;
         let vocab_u32 = vocab as u32;
         let rows_u32 = rows as u32;
@@ -152,6 +167,38 @@ impl SamplingKernels {
             },
         );
         batch.record_dispatch();
+    }
+
+    pub fn encode_repetition_penalty(
+        &mut self,
+        batch: &mut CommandBatch,
+        logits: &MetalBuffer,
+        logits_offset: usize,
+        history_counts: &[[u32; 2]],
+        vocab: usize,
+        rows: usize,
+        penalty: f32,
+        frequency_penalty: f32,
+        presence_penalty: f32,
+    ) {
+        if let Some(len) = self.prepare_repetition_penalty(
+            history_counts,
+            penalty,
+            frequency_penalty,
+            presence_penalty,
+        ) {
+            self.encode_repetition_penalty_prepped(
+                batch,
+                logits,
+                logits_offset,
+                len,
+                vocab,
+                rows,
+                penalty,
+                frequency_penalty,
+                presence_penalty,
+            );
+        }
     }
 
     pub fn encode_greedy_rows(

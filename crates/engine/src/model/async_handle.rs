@@ -220,10 +220,11 @@ impl AsyncEngineHandle {
                                 let _ = reply.send(res);
                             }
                             AsyncEngineCommand::SystemOne { request, reply } => {
-                                let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                                    engine.system_one(&request)
-                                }));
-                                let _ = reply.send(panic_to_error(res));
+                                let res = panic_to_error(
+                                    catch_unwind(async { engine.system_one_async(request).await })
+                                        .await,
+                                );
+                                let _ = reply.send(res);
                             }
                             AsyncEngineCommand::Embed {
                                 text,
@@ -231,10 +232,11 @@ impl AsyncEngineHandle {
                                 dim,
                                 reply,
                             } => {
-                                let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                                    engine.embed(&text, &images, dim)
-                                }));
-                                let _ = reply.send(panic_to_error(res));
+                                let res = panic_to_error(
+                                    catch_unwind(async { engine.embed_async(text, images, dim).await })
+                                        .await,
+                                );
+                                let _ = reply.send(res);
                             }
                             AsyncEngineCommand::Status { reply } => {
                                 let _ = reply.send(EngineStatus {
@@ -253,16 +255,20 @@ impl AsyncEngineHandle {
                                 });
                             }
                             AsyncEngineCommand::WarmPrefix { prefix_text, reply } => {
-                                let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                                    engine.warm_prefix_cache(&prefix_text)
-                                }));
-                                let _ = reply.send(panic_to_error(res));
+                                let res = panic_to_error(
+                                    catch_unwind(async {
+                                        engine.warm_prefix_cache_async(&prefix_text).await
+                                    })
+                                    .await,
+                                );
+                                let _ = reply.send(res);
                             }
                             AsyncEngineCommand::Score { prompt, reply } => {
-                                let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                                    engine.score_prompt(prompt)
-                                }));
-                                let _ = reply.send(panic_to_error(res));
+                                let res = panic_to_error(
+                                    catch_unwind(async { engine.score_prompt_async(prompt).await })
+                                        .await,
+                                );
+                                let _ = reply.send(res);
                             }
                             AsyncEngineCommand::Agents {
                                 system_prompt,
@@ -276,7 +282,7 @@ impl AsyncEngineHandle {
                                         let shared_prefix = format!(
                                             "<|im_start|>system\n{system_prompt}<|im_end|>\n<|im_start|>user\n"
                                         );
-                                        let _ = engine.warm_prefix_cache(&shared_prefix);
+                                        let _ = engine.warm_prefix_cache_async(&shared_prefix).await;
                                     }
                                     let total_agents = agent_prompts.len();
                                     let dev_name = engine.device_name();

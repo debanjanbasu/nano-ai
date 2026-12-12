@@ -366,14 +366,14 @@ fn extract_data_uri_image(url: &str) -> Result<Vec<u8>, &'static str> {
     }
 }
 
-/// Pull inline base64 images out of a request body's `image` / `images` fields.
-fn extract_inline_images(v: &serde_json::Value) -> Result<Vec<Vec<u8>>, &'static str> {
+/// Pull inline base64 image URLs out of a request body's `image` / `images` fields.
+fn inline_image_urls(v: &serde_json::Value) -> Result<Vec<String>, &'static str> {
     let mut out = Vec::new();
     if let Some(s) = v.get("image") {
         let url = s
             .as_str()
             .ok_or("`image` must be a base64 data URI string")?;
-        out.push(extract_data_uri_image(url)?);
+        out.push(url.to_owned());
     }
     if let Some(images) = v.get("images") {
         let arr = images
@@ -383,7 +383,7 @@ fn extract_inline_images(v: &serde_json::Value) -> Result<Vec<Vec<u8>>, &'static
             let url = item
                 .as_str()
                 .ok_or("each entry in `images` must be a base64 data URI string")?;
-            out.push(extract_data_uri_image(url)?);
+            out.push(url.to_owned());
         }
     }
     Ok(out)
@@ -746,7 +746,11 @@ async fn handle_request<
             .await;
         }
         ("POST", "/v1/chat/completions") => {
-            let input = match parse_chat_body(&req.body) {
+            let req_body = req.body.clone();
+            let parsed = tokio::task::spawn_blocking(move || parse_chat_body(&req_body))
+                .await
+                .unwrap_or(Err("request parse task failed"));
+            let input = match parsed {
                 Ok(c) => c,
                 Err(msg) => {
                     let _ = write_json_response(
@@ -972,7 +976,7 @@ async fn handle_request<
                 }
             };
             if let Ok(raw_v) = serde_json::from_slice::<serde_json::Value>(&req.body) {
-                match extract_inline_images(&raw_v) {
+                match decode_inline_images_async(&raw_v).await {
                     Ok(images) => s1_req.images.extend(images),
                     Err(msg) => {
                         let _ = write_json_response(
@@ -1041,7 +1045,7 @@ async fn handle_request<
                     return req.keep_alive;
                 }
             };
-            let images = match extract_inline_images(&v) {
+            let images = match decode_inline_images_async(&v).await {
                 Ok(imgs) => imgs,
                 Err(msg) => {
                     let _ = write_json_response(

@@ -1,0 +1,1 @@
+{"id": "debanjanbasuaus/yowie-2b-bleeding-edge-eval", "title": "Yowie-2B bleeding-edge eval", "code_file": "eval.py", "language": "python", "kernel_type": "script", "is_private": true, "enable_internet": true, "accelerator": "NvidiaTeslaT4", "dataset_sources": [], "competition_sources": [], "kernel_sources": [], "model_sources": []}

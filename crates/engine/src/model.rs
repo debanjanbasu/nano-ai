@@ -222,7 +222,10 @@ impl MemoryProfile {
         let peak =
             |bytes_per_token: usize, tokens: usize| (bytes_per_token * tokens) as u64 * 3 / 2;
         let roomy = budget_bytes >= 6 << 30;
-        let hot_kv_capacity = if roomy { 32_768 } else { 4_096 };
+        // Roomy (Mac-class) hot ring spans 128k tokens in Q4 (~452 MiB worst case) so
+        // long-context prefill/decode on Macs never enters the spill path (which commits
+        // and synchronizes per chunk); phones keep the 4,096-token ring and spill to NVMe.
+        let hot_kv_capacity = if roomy { 131_072 } else { 4_096 };
         let lm_q8 = peak(12 * KvFormat::Q8.token_bytes(), hot_kv_capacity);
         Self {
             budget_bytes,
@@ -234,7 +237,7 @@ impl MemoryProfile {
             },
             kv_q8_max_tokens: {
                 let mut threshold = 1024usize;
-                while threshold * 2 <= hot_kv_capacity
+                while threshold * 2 <= hot_kv_capacity.min(32_768)
                     && peak(12 * KvFormat::Q8.token_bytes(), threshold * 2) <= budget_bytes / 4
                 {
                     threshold *= 2;
@@ -270,6 +273,37 @@ pub struct PrefixCheckpoint {
     mtp_h_last: Option<MetalBuffer>,
     last_used_tick: u64,
     pinned_system: bool,
+}
+
+/// Encoded checkpoint copy batch plus the buffers it fills; created by
+/// `save_checkpoint_prep`, committed (sync or async), then `finish_save_checkpoint`.
+struct CheckpointPrep {
+    batch: Option<CommandBatch>,
+    tokens: Vec<u32>,
+    rope_delta: i32,
+    recurrent: Vec<(MetalBuffer, MetalBuffer)>,
+    attn_kv: Vec<(MetalBuffer, MetalBuffer)>,
+    mtp_kv: Option<(MetalBuffer, MetalBuffer)>,
+    mtp_h_last: Option<MetalBuffer>,
+    last_used_tick: u64,
+    pinned_system: bool,
+}
+
+/// Encoded restore blits plus the state the finisher applies after commit.
+enum RestorePrep {
+    /// Fully applied already (resident reuse or reset); value is the reused prefix length.
+    Ready(usize),
+    Restored(Box<RestoreBatch>),
+}
+
+struct RestoreBatch {
+    batch: Option<CommandBatch>,
+    mtp_batch: Option<CommandBatch>,
+    ckpt_idx: usize,
+    matched: usize,
+    restored_mtp_len: usize,
+    rope_delta: i32,
+    tokens: Vec<u32>,
 }
 
 struct RecurrentState {
@@ -1099,11 +1133,41 @@ impl NanoEngine {
 
 
 
-    fn save_prefix_checkpoint(
+    /// Async twin: awaits the copy batch instead of blocking the worker thread.
+    /// The disk persist is queued only after completion (its writer reads the buffers).
+    async fn save_prefix_checkpoint_async(
         &mut self,
         prefix_tokens: &[u32],
         pinned_system: bool,
     ) -> crate::Result<()> {
+        if let Some(mut prep) = self.save_checkpoint_prep(prefix_tokens, pinned_system)? {
+            if let Some(batch) = prep.batch.take() {
+                batch.commit_and_await().await?;
+            }
+            self.finish_save_checkpoint(prep);
+        }
+        Ok(())
+    }
+
+    fn finish_save_checkpoint(&mut self, prep: CheckpointPrep) {
+        self.prefix_cache.push(PrefixCheckpoint {
+            tokens: prep.tokens,
+            rope_delta: prep.rope_delta,
+            recurrent: prep.recurrent,
+            attn_kv: prep.attn_kv,
+            mtp_kv: prep.mtp_kv,
+            mtp_h_last: prep.mtp_h_last,
+            last_used_tick: prep.last_used_tick,
+            pinned_system: prep.pinned_system,
+        });
+        self.persist_checkpoint(self.prefix_cache.len() - 1);
+    }
+
+    fn save_checkpoint_prep(
+        &mut self,
+        prefix_tokens: &[u32],
+        pinned_system: bool,
+    ) -> crate::Result<Option<CheckpointPrep>> {
         let prefix_len = prefix_tokens.len();
         if self.loop_depth > 1
             || self.nvme_kv.has_spilled()
@@ -1111,7 +1175,7 @@ impl NanoEngine {
             || prefix_len != self.position
             || self.rope_delta != 0
         {
-            return Ok(());
+            return Ok(None);
         }
         self.cache_tick += 1;
         let tick = self.cache_tick;
@@ -1124,10 +1188,10 @@ impl NanoEngine {
             existing.last_used_tick = tick;
             existing.pinned_system |= pinned_system;
             self.persist_checkpoint(idx);
-            return Ok(());
+            return Ok(None);
         }
         if !self.make_room_for_checkpoint(self.checkpoint_bytes(prefix_len)) {
-            return Ok(());
+            return Ok(None);
         }
         let dev = self.ctx.device();
         let state_bytes = (GDN_HEADS * GDN_DIM * GDN_DIM) as usize * 2;
@@ -1219,20 +1283,17 @@ impl NanoEngine {
             });
         }
         batch.blit_buffer_copies(copies)?;
-        batch.commit_and_wait()?;
-        let mtp_kv_bufs = mtp_kv_bufs.map(|(_, mk, mv, _)| (mk, mv));
-        self.prefix_cache.push(PrefixCheckpoint {
+        Ok(Some(CheckpointPrep {
+            batch: Some(batch),
             tokens: prefix_tokens.to_vec(),
             rope_delta: self.rope_delta,
             recurrent: rec_bufs,
             attn_kv: attn_bufs,
-            mtp_kv: mtp_kv_bufs,
+            mtp_kv: mtp_kv_bufs.map(|(_, mk, mv, _)| (mk, mv)),
             mtp_h_last: mtp_h_last_buf,
             last_used_tick: tick,
             pinned_system,
-        });
-        self.persist_checkpoint(self.prefix_cache.len() - 1);
-        Ok(())
+        }))
     }
 
     /// Evict the least valuable in-memory checkpoints until one more of `incoming` bytes fits;
@@ -1329,10 +1390,49 @@ impl NanoEngine {
         );
     }
 
-    fn restore_or_advance_prefix(&mut self, prompt_ids: &[u32]) -> crate::Result<usize> {
+    /// Async twin: awaits both restore batches instead of blocking the worker thread.
+    async fn restore_or_advance_prefix_async(
+        &mut self,
+        prompt_ids: &[u32],
+    ) -> crate::Result<usize> {
+        match self.restore_prep(prompt_ids)? {
+            RestorePrep::Ready(reused) => Ok(reused),
+            RestorePrep::Restored(mut prep) => {
+                if let Some(batch) = prep.batch.take()
+                    && let Err(e) = batch.commit_and_await().await
+                {
+                    return Err(self.restore_failed(prep.ckpt_idx, e));
+                }
+                self.apply_restore_state(&prep);
+                if let Some(mtp_batch) = prep.mtp_batch.take() {
+                    mtp_batch.commit_and_await().await?;
+                    self.mtp_pos = prep.matched;
+                }
+                Ok(prep.matched)
+            }
+        }
+    }
+
+    fn restore_failed(&mut self, ckpt_idx: usize, e: nano_metal::Error) -> Error {
+        self.reset();
+        self.prefix_cache.swap_remove(ckpt_idx);
+        e.into()
+    }
+
+    fn apply_restore_state(&mut self, prep: &RestoreBatch) {
+        self.position = prep.matched;
+        self.mtp_pos = prep.restored_mtp_len;
+        self.hot_base_pos = 0;
+        self.rope_delta = prep.rope_delta;
+        self.active_tokens.clone_from(&prep.tokens);
+        self.recent_token_counts.clear();
+        self.dry_scratch.clear();
+    }
+
+    fn restore_prep(&mut self, prompt_ids: &[u32]) -> crate::Result<RestorePrep> {
         if prompt_ids.len() <= 1 || self.loop_depth > 1 || self.nvme_kv.has_spilled() {
             self.reset();
-            return Ok(0);
+            return Ok(RestorePrep::Ready(0));
         }
         let max_reusable = prompt_ids.len() - 1;
         let resident_lcp = self
@@ -1358,6 +1458,7 @@ impl NanoEngine {
             resident_lcp == self.position && self.position > 0 && self.rope_delta == 0;
 
         // A longer prefix on disk is mapped zero-copy and joins the in-memory checkpoints.
+        // (The map is mmap + header validation only; buffers wrap the mapping zero-copy.)
         if let Some(disk) = &self.disk_cache
             && let Some(loaded) = disk.load(
                 &self.ctx,
@@ -1400,7 +1501,7 @@ impl NanoEngine {
 
         if resident_usable && best_ckpt_len <= resident_lcp {
             self.active_tokens.truncate(resident_lcp);
-            return Ok(resident_lcp);
+            return Ok(RestorePrep::Ready(resident_lcp));
         }
 
         if let Some(ckpt_idx) = best_ckpt_idx {
@@ -1482,15 +1583,9 @@ impl NanoEngine {
             } else {
                 0
             };
-            if let Err(e) = batch
-                .blit_buffer_copies(copies)
-                .and_then(|()| batch.commit_and_wait())
-            {
-                self.reset();
-                self.prefix_cache.swap_remove(ckpt_idx);
-                return Err(e.into());
+            if let Err(e) = batch.blit_buffer_copies(copies) {
+                return Err(self.restore_failed(ckpt_idx, e));
             }
-
             let rope_delta = ckpt.rope_delta;
             let restored_tokens = ckpt.tokens.clone();
             self.position = matched;
@@ -1519,7 +1614,7 @@ impl NanoEngine {
         }
 
         self.reset();
-        Ok(0)
+        Ok(RestorePrep::Ready(0))
     }
 
     #[must_use]
@@ -1747,13 +1842,18 @@ impl NanoEngine {
     /// Pre-prefill and pin a shared `prefix_text` (e.g. a system prompt + shared context) in `PrefixCache`
     /// so all subsequent agent prompts starting with `prefix_text` skip prefilling it!
     pub fn warm_prefix_cache(&mut self, prefix_text: &str) -> crate::Result<usize> {
+        block_on_future(self.warm_prefix_cache_async(prefix_text))
+    }
+
+    /// Async twin of `warm_prefix_cache`: every GPU step is awaited, never waited on.
+    pub async fn warm_prefix_cache_async(&mut self, prefix_text: &str) -> crate::Result<usize> {
         let ids = self.encode_text(prefix_text)?;
         if ids.len() < 8 {
             return Ok(0);
         }
-        self.prefill_prefix(&ids)?;
+        self.prefill_prefix_async(&ids).await?;
         // Best-effort: the prefix stays resident even when no checkpoint fits.
-        let _ = self.save_prefix_checkpoint(&ids, true);
+        let _ = self.save_prefix_checkpoint_async(&ids, true).await;
         Ok(ids.len())
     }
 
@@ -1761,22 +1861,28 @@ impl NanoEngine {
     /// tokens or a checkpoint for any shared prefix, so a prompt that extends `ids` (the user's
     /// text so far, while they type) only prefills its remainder.
     pub fn prefill_prefix(&mut self, ids: &[u32]) -> crate::Result<()> {
+        block_on_future(self.prefill_prefix_async(ids))
+    }
+
+    /// Async twin of `prefill_prefix`.
+    pub async fn prefill_prefix_async(&mut self, ids: &[u32]) -> crate::Result<()> {
         if self.position == ids.len() && self.active_tokens == ids {
             return Ok(());
         }
-        let mut start = self.restore_or_advance_prefix(ids)?;
+        let mut start = self.restore_or_advance_prefix_async(ids).await?;
         while start < ids.len() {
             let end = (start + self.profile.prefill_rows).min(ids.len());
             let chunk = &ids[start..end];
             let is_last = end == ids.len();
-            self.forward_step(
+            self.forward_step_async(
                 Some(chunk),
                 chunk.len(),
                 Rope::Text(self.rope_delta),
                 false,
                 0,
                 0,
-            )?;
+            )
+            .await?;
             self.position += chunk.len();
             self.active_tokens.extend_from_slice(chunk);
             if self.mtp.is_some()
@@ -1817,7 +1923,7 @@ impl NanoEngine {
                             0,
                         )?;
                     }
-                    mtp_batch.commit_and_wait()?;
+                    mtp_batch.commit_and_await().await?;
                     self.mtp_pos = end.saturating_sub(1);
                 } else {
                     self.encode_mtp_step(
@@ -1829,7 +1935,7 @@ impl NanoEngine {
                         false,
                         0,
                     )?;
-                    mtp_batch.commit_and_wait()?;
+                    mtp_batch.commit_and_await().await?;
                     self.mtp_pos = end;
                 }
             }
@@ -1841,6 +1947,11 @@ impl NanoEngine {
     /// Teacher-forced scoring of `ids` from an empty context, one entry per position. Backs the
     /// `OpenAI` `/v1/completions` `echo` + `logprobs` mode that evaluation harnesses use.
     pub fn score_tokens(&mut self, ids: &[u32]) -> crate::Result<Vec<TokenScore>> {
+        block_on_future(self.score_tokens_async(ids))
+    }
+
+    /// Async twin of `score_tokens`.
+    pub async fn score_tokens_async(&mut self, ids: &[u32]) -> crate::Result<Vec<TokenScore>> {
         if ids.is_empty() || ids.iter().any(|&id| id as usize >= VOCAB) {
             return Err(Error::InvalidArgument(
                 "ids must be 1+ token ids below the vocab size".into(),
@@ -1854,7 +1965,7 @@ impl NanoEngine {
         // Generation keeps its small buffer; scoring borrows the wide one and always swaps back.
         std::mem::swap(&mut self.logits, &mut logits);
         self.reset();
-        let scores = self.score_blocks(ids, rows);
+        let scores = self.score_blocks_async(ids, rows).await;
         std::mem::swap(&mut self.logits, &mut logits);
         self.score_logits = Some(logits);
         self.reset();
@@ -1862,7 +1973,11 @@ impl NanoEngine {
     }
 
     #[expect(unsafe_code)]
-    fn score_blocks(&mut self, ids: &[u32], rows: usize) -> crate::Result<Vec<TokenScore>> {
+    async fn score_blocks_async(
+        &mut self,
+        ids: &[u32],
+        rows: usize,
+    ) -> crate::Result<Vec<TokenScore>> {
         let threads = thread::available_parallelism().map_or(1, std::num::NonZero::get);
         let empty = TokenScore {
             top: 0,
@@ -1871,14 +1986,15 @@ impl NanoEngine {
         };
         let mut scores = vec![empty; ids.len()];
         for (b, block) in ids.chunks(rows).enumerate() {
-            self.forward_step(
+            self.forward_step_async(
                 Some(block),
                 block.len(),
                 Rope::Text(0),
                 false,
                 block.len(),
                 0,
-            )?;
+            )
+            .await?;
             self.position += block.len();
             let logits = unsafe { &self.logits.as_slice::<f32>()[..block.len() * VOCAB] };
             let next = &ids[b * rows + 1..];
@@ -1915,7 +2031,7 @@ impl NanoEngine {
                 "prompt must be 1+ valid token ids".into(),
             ));
         }
-        let scores = self.score_tokens(&ids)?;
+        let scores = self.score_tokens_async(&ids).await?;
         let piece = |id: u32| {
             self.tokenizer.as_ref().map_or_else(
                 || id.to_string(),
@@ -2198,9 +2314,7 @@ impl NanoEngine {
         let hot_used = self.position.saturating_sub(self.hot_base_pos);
         let q4_bytes = self.kv_capacity * KvFormat::Q4.token_bytes();
         let dev = self.ctx.device();
-        let convert_buf = |old: &MetalBuffer, new: &mut MetalBuffer| {
-            let src = unsafe { old.as_slice::<u8>() };
-            let dst = unsafe { new.as_mut_slice::<u8>() };
+        let convert_buf = |src: &[u8], dst: &mut [u8]| {
             for t in 0..hot_used {
                 let srow = &src[t * 544..(t + 1) * 544];
                 let drow = &mut dst[t * 288..(t + 1) * 288];
@@ -2230,38 +2344,51 @@ impl NanoEngine {
             }
         };
         // Stage every Q4 buffer before swapping any: if an allocation fails, all old
-        // Q8 buffers stay in place and the error propagates to the caller.
+        // Q8 buffers stay in place and the error propagates to the caller. The
+        // requantization itself is embarrassingly parallel across caches (disjoint
+        // buffers), so run it on scoped threads.
         let count = self.attention_caches.len()
             + self.lt2_attention.iter().map(Vec::len).sum::<usize>()
             + usize::from(self.mtp_kv.is_some());
-        let mut staged = Vec::with_capacity(count);
+        let mut staged: Vec<(MetalBuffer, MetalBuffer)> = Vec::with_capacity(count);
         for _ in 0..count {
             staged.push((
                 MetalBuffer::empty(dev, q4_bytes)?,
                 MetalBuffer::empty(dev, q4_bytes)?,
             ));
         }
-        let mut staged = staged.into_iter();
-        let mut convert_cache = |c: &mut FullAttentionCache| {
-            if let Some((mut nk, mut nv)) = staged.next() {
-                if hot_used > 0 {
-                    convert_buf(&c.k_cache, &mut nk);
-                    convert_buf(&c.v_cache, &mut nv);
-                }
-                c.k_cache = nk;
-                c.v_cache = nv;
-            }
-        };
-        for c in &mut self.attention_caches {
-            convert_cache(c);
-        }
+        let mut caches: Vec<&mut FullAttentionCache> = Vec::with_capacity(count);
+        caches.extend(self.attention_caches.iter_mut());
         for pass in &mut self.lt2_attention {
-            for c in pass {
-                convert_cache(c);
-            }
+            caches.extend(pass.iter_mut());
         }
         if let Some(mtp_cache) = &mut self.mtp_kv {
-            convert_cache(mtp_cache);
+            caches.push(mtp_cache);
+        }
+        if hot_used > 0 {
+            // `MetalBuffer` is not `Sync`, so hand each thread raw pointers into the
+            // disjoint, stable old/new allocations (both outlive the scope join).
+            let mut jobs: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(count * 2);
+            for (cache, (nk, nv)) in caches.iter().zip(&staged) {
+                for (old, new) in [(&cache.k_cache, nk), (&cache.v_cache, nv)] {
+                    let s = unsafe { old.as_slice::<u8>() };
+                    let d = unsafe { new.as_slice::<u8>() };
+                    jobs.push((s.as_ptr() as usize, d.as_ptr() as usize, s.len(), d.len()));
+                }
+            }
+            std::thread::scope(|scope| {
+                for (sp, dp, slen, dlen) in jobs {
+                    scope.spawn(move || {
+                        let src = unsafe { std::slice::from_raw_parts(sp as *const u8, slen) };
+                        let dst = unsafe { std::slice::from_raw_parts_mut(dp as *mut u8, dlen) };
+                        convert_buf(src, dst);
+                    });
+                }
+            });
+        }
+        for (cache, (nk, nv)) in caches.into_iter().zip(staged) {
+            cache.k_cache = nk;
+            cache.v_cache = nv;
         }
         if let Some(disk) = self.disk_cache.take() {
             self.disk_cache = disk.reopen(KvFormat::Q4);
@@ -2411,28 +2538,6 @@ impl NanoEngine {
     }
 
 
-    fn forward_step(
-        &mut self,
-        token_ids: Option<&[u32]>,
-        tokens: usize,
-        rope: Rope<'_>,
-        speculative_verify: bool,
-        compute_logits_rows: usize,
-        sample_top_k: usize,
-    ) -> crate::Result<()> {
-        let (batch, ane_offload) = self.encode_forward_step(
-            None,
-            token_ids,
-            tokens,
-            rope,
-            speculative_verify,
-            compute_logits_rows,
-            sample_top_k,
-            true,
-        )?;
-        batch.commit_and_wait()?;
-        self.finish_ane(ane_offload)
-    }
 
     /// Encode a forward step and await GPU completion asynchronously without blocking the worker thread.
     async fn forward_step_async(
@@ -3359,10 +3464,13 @@ impl NanoEngine {
         Ok((batch, ane_offload))
     }
 
-    fn embed_tokens_into_hidden(&mut self, ids: &[u32]) -> crate::Result<()> {
+    /// Async twin of `embed_tokens_into_hidden`: await GPU completion instead of
+    /// blocking the worker thread (the caller CPU-splices the result right after).
+    async fn embed_tokens_into_hidden_async(&mut self, ids: &[u32]) -> crate::Result<()> {
         let mut batch = CommandBatch::new(&self.ctx)?;
         self.encode_embed_tokens(&mut batch, ids);
-        Ok(batch.commit_and_wait()?)
+        batch.commit_and_await().await?;
+        Ok(())
     }
 
     #[expect(unsafe_code)]
@@ -3730,16 +3838,15 @@ impl NanoEngine {
         top_k: usize,
         gpu_params: (f32, f32, f32),
         seed: u32,
+        rep_len: Option<usize>,
     ) -> crate::Result<()> {
         let off = row as usize * slice_vocab * 4;
-        if ((self.rep_penalty - 1.0).abs() > 1e-4 || self.presence_penalty.abs() > 1e-4)
-            && !self.recent_token_counts.is_empty()
-        {
-            self.sampling.encode_repetition_penalty(
+        if let Some(len) = rep_len {
+            self.sampling.encode_repetition_penalty_prepped(
                 batch,
                 &self.mtp_logits_buf,
                 off,
-                &self.recent_token_counts,
+                len,
                 slice_vocab,
                 1,
                 self.rep_penalty,
@@ -3817,6 +3924,7 @@ impl NanoEngine {
                 top_k,
                 gpu_params,
                 seed ^ (j as u32),
+                rep_len,
             )?;
         }
         let n = max_chain + 1;
@@ -3956,6 +4064,11 @@ impl NanoEngine {
     }
 
     fn record_recent_token(&mut self, token_id: u32, weight: u32) {
+        // Counts are only consumed while a penalty is active (`build_dry_penalties` gate),
+        // and every activation site clears the list first, so tracking while inactive is waste.
+        if (self.rep_penalty - 1.0).abs() <= 1e-4 && self.presence_penalty.abs() <= 1e-4 {
+            return;
+        }
         let tagged = 0xFF00_0000 | (token_id & 0x00FF_FFFF);
         if let Some(entry) = self
             .recent_token_counts
@@ -4243,12 +4356,13 @@ impl NanoEngine {
         Ok(())
     }
 
-    /// Encode one or more raw image blobs through lazy `Region "vision"` + MGVB (auto-offloading
-    /// the 24 `ViT` MLP blocks to the Apple Neural Engine whenever calibrated faster & accurate on
-    /// this chip) and evict both `VisionEncoder` and ANE surfaces right afterward (`0 MiB` vision
-    /// RAM during text decode).
-    fn encode_images_lazy(&mut self, images: &[Vec<u8>]) -> crate::Result<Vec<EncodedImage>> {
-        if images.is_empty() {
+    /// Encode already-prepared images (async entry points decode on the blocking pool
+    /// first). Evicting the vision tower afterwards is the caller's job.
+    fn encode_images_inner(
+        &mut self,
+        prepared: &[PreparedImage],
+    ) -> crate::Result<Vec<EncodedImage>> {
+        if prepared.is_empty() {
             return Ok(Vec::new());
         }
         self.ensure_vision_tower()?;
@@ -4272,7 +4386,7 @@ impl NanoEngine {
                 });
             }
         }
-        let mut encoded = Vec::with_capacity(images.len());
+        let mut encoded = Vec::with_capacity(prepared.len());
         {
             let vis = self
                 .vision
@@ -4287,10 +4401,7 @@ impl NanoEngine {
                 _ => None,
             };
             let mut calibrated = self.vision_ane_decision.is_some();
-            for raw in images {
-                // Prepare one image at a time so decoded patch vectors never accumulate
-                // for all images before encoding starts.
-                let img = PreparedImage::from_bytes(raw, 1280)?;
+            for img in prepared {
                 if !calibrated && let Some(off) = offload {
                     let calib_tokens = (img.num_patches() as u32).clamp(64, 1024);
                     self.vision_ane_decision =
@@ -4299,10 +4410,9 @@ impl NanoEngine {
                 }
                 let active_ane =
                     offload.filter(|_| matches!(self.vision_ane_decision, Some(Ok(_))));
-                encoded.push(vis.encode_with_ane(&self.ctx, &img, active_ane)?);
+                encoded.push(vis.encode_with_ane(&self.ctx, img, active_ane)?);
             }
         }
-        self.vision = None;
         Ok(encoded)
     }
 
@@ -4342,7 +4452,7 @@ impl NanoEngine {
         let t_prefill_start = Instant::now();
         // Restore longest matching prefix checkpoint (or zero-copy resident continuation), then
         // prefill remaining tokens in chunks with automatic milestone checkpointing.
-        let mut reused = self.restore_or_advance_prefix(prompt_ids)?;
+        let mut reused = self.restore_or_advance_prefix_async(prompt_ids).await?;
         // YaRN factor derives only from the actual prompt length (never a planned
         // generation budget): set it before the first prefill read so every chunk
         // sees one consistent factor; `ensure_kv_capacity` only ever raises it.
@@ -4350,6 +4460,9 @@ impl NanoEngine {
             self.yarn_factor =
                 ((prompt_ids.len() as f32) / (NATIVE_CONTEXT_TOKENS as f32)).clamp(1.0, 4.0);
         }
+        // Grow KV once for the known prompt length (capped at the hot window) instead of
+        // doubling from 1,024 mid-prefill and blitting the accumulated cache at every step.
+        self.ensure_kv_capacity(prompt_ids.len().min(self.profile.hot_kv_capacity))?;
         let milestones = self.prefill_milestones(prompt_ids);
         let mut start = reused;
         let mut last_chunk_start = start;
@@ -4464,7 +4577,9 @@ impl NanoEngine {
                 && !is_last
             {
                 // Best-effort: a checkpoint that cannot be made only costs a later prefill.
-                let _ = self.save_prefix_checkpoint(&prompt_ids[..m_pos], pinned);
+                let _ = self
+                    .save_prefix_checkpoint_async(&prompt_ids[..m_pos], pinned)
+                    .await;
             }
             start = end;
         }
@@ -4710,17 +4825,22 @@ impl NanoEngine {
         // Reused `[anchor, drafts...]` verify-block buffer; `MAX_VERIFY_TOKENS + 1` rows is the
         // longest block a round can encode.
         let mut verify_block = Vec::with_capacity(MAX_VERIFY_TOKENS + 1);
+        let mut think_checked = 0_usize;
 
         while generated.len() < max_new_tokens && !should_stop() {
-            if !closed_thinking
-                && generated
+            if !closed_thinking {
+                // Monotonic cursor: by invariant no think-end exists before `think_checked`,
+                // so only the unscanned tail needs checking (was an O(n) rescan per token).
+                let hit = generated[think_checked..]
                     .iter()
-                    .any(|&id| matches!(id, THINK_END_ID | TOOL_CALL_START_ID))
-            {
-                closed_thinking = true;
-                self.rep_penalty = sampler.repetition_penalty();
-                self.presence_penalty = 0.0;
-                self.recent_token_counts.clear();
+                    .any(|&id| matches!(id, THINK_END_ID | TOOL_CALL_START_ID));
+                think_checked = generated.len();
+                if hit {
+                    closed_thinking = true;
+                    self.rep_penalty = sampler.repetition_penalty();
+                    self.presence_penalty = 0.0;
+                    self.recent_token_counts.clear();
+                }
             }
             let anchor = *generated.last().unwrap_or(&0);
             let remaining = max_new_tokens - generated.len();
@@ -5292,7 +5412,7 @@ impl NanoEngine {
             let end = (start + self.profile.prefill_rows).min(prompt_ids.len());
             let chunk = &prompt_ids[start..end];
             let is_last = end == prompt_ids.len();
-            self.embed_tokens_into_hidden(chunk)?;
+            self.embed_tokens_into_hidden_async(chunk).await?;
             unsafe {
                 let h_slice = &mut self.hidden.as_mut_slice::<f32>()[..chunk.len() * WIDTH];
                 for (t, &id) in chunk.iter().enumerate() {
@@ -5340,11 +5460,22 @@ impl NanoEngine {
     /// Evaluate a `TypeSafe` System One request (`noul` / `choice` / `score`) in one prefill pass
     /// per question (`0` generated tokens), using native `lm_head` option-logit readout (with an
     /// optional swappable System One `LoRA` in `Region "aux"`), or `DecisionHead` when packed.
-    #[expect(unsafe_code)]
     pub fn system_one(&mut self, req: &SystemOneRequest) -> crate::Result<SystemOneResponse> {
+        block_on_future(self.system_one_async(req.clone()))
+    }
+
+    /// Async twin of `system_one`: image decode runs on the blocking pool and every
+    /// GPU step is awaited instead of waited on.
+    #[expect(unsafe_code)]
+    pub async fn system_one_async(
+        &mut self,
+        mut req: SystemOneRequest,
+    ) -> crate::Result<SystemOneResponse> {
         let t0 = Instant::now();
-        let (state_text, questions) = prepare_request(req)?;
-        let encoded_images = self.encode_images_lazy(&req.images)?;
+        let (state_text, questions) = prepare_request(&req)?;
+        let prepared = Self::prepare_images_async(std::mem::take(&mut req.images)).await?;
+        let encoded_images = self.encode_images_inner(&prepared)?;
+        self.vision = None;
 
         // Lazily load Region "aux" if present (optional swappable System One `LoRA` / `DecisionHead`).
         self.ensure_aux_region()?;
@@ -5356,7 +5487,7 @@ impl NanoEngine {
         self.loop_depth = 1; // System One uses a single causal prefill pass
         self.lora_active = has_s1_lora;
 
-        let result = (|| -> crate::Result<SystemOneResponse> {
+        let result = async {
             let mut answers: BTreeMap<String, SystemOneAnswer> = BTreeMap::new();
             let mut total_input_tokens = 0_usize;
             let mut used_decision_head = false;
@@ -5420,7 +5551,7 @@ impl NanoEngine {
                     let end = (start + self.profile.prefill_rows).min(total_len);
                     let chunk = &ids[start..end];
                     let is_last = end == total_len;
-                    self.embed_tokens_into_hidden(chunk)?;
+                    self.embed_tokens_into_hidden_async(chunk).await?;
                     unsafe {
                         let h_slice = &mut self.hidden.as_mut_slice::<f32>()[..chunk.len() * WIDTH];
                         if !encoded_images.is_empty() {
@@ -5454,7 +5585,8 @@ impl NanoEngine {
                         Rope::Canvas(&rope_buf, 0)
                     };
                     let compute_logits_rows = usize::from(!use_dh && is_last);
-                    self.forward_step(None, chunk.len(), rope, false, compute_logits_rows, 0)?;
+                    self.forward_step_async(None, chunk.len(), rope, false, compute_logits_rows, 0)
+                        .await?;
                     self.position += chunk.len();
                     start = end;
                 }
@@ -5478,7 +5610,7 @@ impl NanoEngine {
                         1,
                         EPSILON,
                     );
-                    norm_batch.commit_and_wait()?;
+                    norm_batch.commit_and_await().await?;
                     let h_j = unsafe { &self.normed.as_slice::<f32>()[..WIDTH] };
                     head.probabilities(h_j, q.options.len())
                 } else {
@@ -5508,7 +5640,8 @@ impl NanoEngine {
                 latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
                 mode: mode.into(),
             })
-        })();
+        }
+        .await;
 
         self.lora_active = false;
         self.loop_depth = saved_loop_depth;
@@ -5519,9 +5652,22 @@ impl NanoEngine {
     /// Compute an L2-normalized Matryoshka (`64..=2048d`) multimodal embedding from text and/or
     /// images, using `EmbeddingHead` in `Region "aux"` when packed or the final-RMSNorm last-token
     /// representation natively.
-    #[expect(unsafe_code)]
     pub fn embed(&mut self, text: &str, images: &[Vec<u8>], dim: usize) -> crate::Result<Vec<f32>> {
-        let encoded_images = self.encode_images_lazy(images)?;
+        block_on_future(self.embed_async(text.to_owned(), images.to_vec(), dim))
+    }
+
+    /// Async twin of `embed`: image decode runs on the blocking pool and every GPU
+    /// step is awaited instead of waited on.
+    #[expect(unsafe_code)]
+    pub async fn embed_async(
+        &mut self,
+        text: String,
+        images: Vec<Vec<u8>>,
+        dim: usize,
+    ) -> crate::Result<Vec<f32>> {
+        let prepared = Self::prepare_images_async(images).await?;
+        let encoded_images = self.encode_images_inner(&prepared)?;
+        self.vision = None;
         self.ensure_aux_region()?;
         let head = self.aux.as_ref().and_then(|a| a.embedding_head.clone());
 
@@ -5529,7 +5675,7 @@ impl NanoEngine {
         self.loop_depth = 1;
         self.lora_active = false;
 
-        let result = (|| -> crate::Result<Vec<f32>> {
+        let result = async {
             let mut ids = self.encode_text("<|im_start|>user\n")?;
             for img in &encoded_images {
                 ids.push(VISION_START_ID);
@@ -5556,7 +5702,7 @@ impl NanoEngine {
                 let end = (start + self.profile.prefill_rows).min(total_len);
                 let chunk = &ids[start..end];
                 let is_last = end == total_len;
-                self.embed_tokens_into_hidden(chunk)?;
+                self.embed_tokens_into_hidden_async(chunk).await?;
                 unsafe {
                     let h_slice = &mut self.hidden.as_mut_slice::<f32>()[..chunk.len() * WIDTH];
                     if !encoded_images.is_empty() {
@@ -5604,7 +5750,7 @@ impl NanoEngine {
                 1,
                 EPSILON,
             );
-            norm_batch.commit_and_wait()?;
+            norm_batch.commit_and_await().await?;
             let h_e = unsafe { &self.normed.as_slice::<f32>()[..WIDTH] };
             Ok(head.as_ref().map_or_else(
                 || {
@@ -5618,7 +5764,8 @@ impl NanoEngine {
                 },
                 |h| h.project(h_e, dim),
             ))
-        })();
+        }
+        .await;
 
         self.loop_depth = saved_loop_depth;
         self.reset();
