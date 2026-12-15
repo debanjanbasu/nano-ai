@@ -1,0 +1,1 @@
+{"id": "debanjanbasuaus/yowie-2b-gguf-gpu-eval-qwen4-35b-a3b", "title": "Yowie-2B GGUF GPU eval (Qwen4-35B-A3B)", "code_file": "eval_gguf.py", "language": "python", "kernel_type": "script", "is_private": true, "enable_internet": true, "enable_gpu": true, "machine_shape": "NvidiaTeslaT4", "dataset_sources": [], "competition_sources": [], "kernel_sources": [], "model_sources": []}

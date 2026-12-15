@@ -1,0 +1,11 @@
+{
+  "label": "Yowie-2B",
+  "model": "models/yowie-2b/yowie-2b.bin",
+  "size_mib": 1108.4,
+  "math500": {
+    "passed": 16,
+    "total": 35,
+    "acc": 0.4571
+  },
+  "avg_tok_s": 70.07
+}

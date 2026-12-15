@@ -1,0 +1,22 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    # Official label for the macOS 27 + Xcode 27 image (GA Oct 2026);
+    # macos-latest still points at the macOS 26 image.
+    runs-on: xcode-27
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      # No toolchain input: dtolnay/rust-toolchain reads rust-toolchain.toml
+      # (floating nightly + clippy/rust-src components + aarch64 targets).
+      - uses: dtolnay/rust-toolchain@nightly
+      # Always build with the newest Xcode present on the runner image.
+      - run: sudo xcode-select --switch "$(ls -d /Applications/Xcode_*.app | sort -V | tail -1)"
+      - run: cargo clippy --workspace --all-targets
+      - run: cargo test --workspace
+      - run: cargo build --release --workspace

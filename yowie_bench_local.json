@@ -1,0 +1,54 @@
+{
+  "label": "Yowie-2B",
+  "model": "models/yowie-2b/yowie-2b.bin",
+  "size_mib": 1108.4,
+  "multipl_e_rust": {
+    "passed": 8,
+    "total": 10,
+    "pass@1": 0.8
+  },
+  "multipl_e_ts": {
+    "passed": 10,
+    "total": 10,
+    "pass@1": 1.0
+  },
+  "swebench_verified_loc": {
+    "passed": 12,
+    "total": 12,
+    "acc": 1.0
+  },
+  "gsm8k": {
+    "passed": 8,
+    "total": 10,
+    "acc": 0.8
+  },
+  "math500": {
+    "passed": 7,
+    "total": 10,
+    "acc": 0.7
+  },
+  "gpqa_diamond": {
+    "passed": 3,
+    "total": 10,
+    "acc": 0.3
+  },
+  "mmlu_pro": {
+    "passed": 4,
+    "total": 10,
+    "acc": 0.4
+  },
+  "avg_tok_s": 65.51,
+  "request_errors": 12,
+  "rust_nightly_std": {
+    "passed": 4,
+    "total": 10,
+    "acc": 0.4,
+    "_note": "regenerated fixture: 10 feature gates verified vs local rustc 1.102-nightly, same prompts/scorer as bench.py"
+  },
+  "system_one_financial_vision": {
+    "passed": 4,
+    "total": 4,
+    "acc": 1.0,
+    "_note": "synthetic PIL-drawn documents (original .amp/in fixtures absent from checkout), same questions/scorer"
+  }
+}

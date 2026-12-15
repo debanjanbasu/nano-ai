@@ -1,0 +1,62 @@
+[
+  {
+    "kind": "unstable",
+    "item": "f32x8",
+    "module": "std::simd",
+    "feature": "portable_simd"
+  },
+  {
+    "kind": "unstable",
+    "item": "let chains in if expressions",
+    "module": "core (language)",
+    "feature": "let_chains"
+  },
+  {
+    "kind": "unstable",
+    "item": "const trait impls",
+    "module": "core::marker",
+    "feature": "const_trait_impl"
+  },
+  {
+    "kind": "unstable",
+    "item": "generic const expressions",
+    "module": "core (language)",
+    "feature": "generic_const_exprs"
+  },
+  {
+    "kind": "unstable",
+    "item": "VaList",
+    "module": "core::ffi",
+    "feature": "c_variadic"
+  },
+  {
+    "kind": "unstable",
+    "item": "default field values",
+    "module": "core (language)",
+    "feature": "default_field_values"
+  },
+  {
+    "kind": "unstable",
+    "item": "negative impls",
+    "module": "core::marker",
+    "feature": "negative_impls"
+  },
+  {
+    "kind": "unstable",
+    "item": "associated type bounds",
+    "module": "core (language)",
+    "feature": "associated_type_bounds"
+  },
+  {
+    "kind": "unstable",
+    "item": "auto traits",
+    "module": "core::marker",
+    "feature": "auto_traits"
+  },
+  {
+    "kind": "unstable",
+    "item": "type alias impl trait",
+    "module": "core (language)",
+    "feature": "type_alias_impl_trait"
+  }
+]

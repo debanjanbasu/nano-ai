@@ -1,0 +1,13 @@
+/target/
+/.amp/
+*.DS_Store
+__pycache__/
+*.pyc
+.prompt-cache/
+*.log
+.venv/
+xcuserdata/
+DerivedData/
+*.safetensors
+kaggle_eval/output/
+kaggle_gguf/output/
