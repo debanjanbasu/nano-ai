@@ -10,3 +10,6 @@ DerivedData/
 *.safetensors
 kaggle_eval/output/
 kaggle_gguf/output/
+/ios/.bsp/
+/ios/.build/
+/ios/xtool/

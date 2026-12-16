@@ -7,14 +7,14 @@ Every external claim carries a citation.
 
 **Machine/device note:** no benchmarks were run for this document (research-only assignment).
 All "current" numbers are the repo's own measured baselines from `README.md` (Apple M2 16 GB and
-iPhone SE 3 / A15 4 GB); they are attributed there, not re-measured here.
+iPhone SE 3 / A15 4 GB); they are attributed there, not re-measured here (SE figures updated from the 2026-12-16 xtool device run documented in README.md).
 
 ## Baseline (repo-measured, from README.md)
 
 | Device | Prefill | Decode | Notes |
 |---|---|---|---|
-| Apple M2 16 GB | 1,499 tok/s | 104.2 tok/s plain / 109.6 Rust (MTP) | ANE on, ~1.30 GiB steady |
-| iPhone SE 3 (A15, 4 GB) | 337.6 tok/s | 44.4 tok/s (59/71 MTP accepted) | 1,269/1,343 MiB, ANE on |
+| Apple M2 16 GB | 1,079.7 tok/s | 112.5 tok/s plain / 100.4 Rust (MTP) | ANE on, ~1.30 GiB steady |
+| iPhone SE 3 (A15, 4 GB) | 264.6 tok/s | 43.4 tok/s (620-token Rust prompt) | 1,289/1,342 MiB, ANE on |
 
 Key decode facts verified in code:
 
@@ -125,7 +125,7 @@ without freezing the control flow. Independent-capture-of-verify-block exists vi
 **Expected gain / measurement:** unknown until measured; the repo already records
 `decode_encode_ms`/`decode_cpu_ms` (`decode.rs:213-215`) — first step is to read those numbers on
 SE (a profiling task, not a code change). If encode CPU is <10% of the 22.5 ms/token budget
-(44.4 tok/s), this whole area is **not applicable** because the bottleneck is GPU bandwidth, not
+(43.4 tok/s), this whole area is **not applicable** because the bottleneck is GPU bandwidth, not
 encoding. Third-party decode profiles on Apple Silicon find large non-kernel overheads
 ([frederic.ai decode profile](https://frederic.ai/posts/where-the-other-half-goes)), so measure
 before dismissing. **Effort/risk:** medium (chunked commit) / low; full graph capture high / high.
@@ -214,7 +214,7 @@ risk — Apple can break it any OS; the repo already treats it as best-effort wi
 commits use `commit_and_wait()` (`crates/engine/src/model/kv.rs:166,307`). On SE the hot ring is
 only 4,096 tokens (`model/mod.rs:222`), so any >4K-token conversation hits this path every page.
 
-**Expected gain:** latency only in spilled contexts (not the 44.4 tok/s steady number); makes
+**Expected gain:** latency only in spilled contexts (not the 43.4 tok/s steady number); makes
 long-context SE responses stream instead of stalling per 64-token page. **Measurement:** time to
 first token + tok/s at 8K–32K context on SE via `./ios/test-device.sh`. **Effort/risk:** low-medium
 / medium. **SDK/OS:** `MTLIOCommandQueue` is concurrent-type capable already

@@ -41,9 +41,9 @@ SWE-bench Verified: Claude Opus 4.5 79.2% (llmbenchmark.ai). GPQA Diamond: GPT-6
 
 ## Coverage gaps (open)
 - No prefill-vs-decode scaling sweep (only the fixed 96-piece CLI bench and single-prompt server telemetry).
-- No DeltaNet chunked-prefill vs token-by-token logits/state parity check in the eval scripts (claimed parity-verified in README §Optimizations, no script here; the reverted chunkwise WY variant left no test behind).
+- No DeltaNet chunked-prefill vs token-by-token logits/state parity check in the eval scripts (README claim corrected 2026-12-16; serial-scan chunked-prefill parity regression test exists in engine tests, no eval-script parity check).
 - MATH prompts ending `length` at 8,192 tokens (2/5 in the partial re-run) → decode decay on long reasoning deserves a telemetry-tracked suite.
-- iPhone numbers (337.6 prefill / 44.4 decode tok/s) come from `./ios/test-device.sh` runs not reproduced this session.
+- iPhone SE 3 re-measured 2026-12-16 via `./ios/test-device.sh` (xtool): 264.6 tok/s prefill (warm; 110.9 cold), 43.4 tok/s decode (620-token Rust prompt), 1,289 MiB footprint / 1,342 MiB peak.
 
 ## Reproduce
 ```sh

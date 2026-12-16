@@ -31,9 +31,9 @@ Measured 2026-12-16 on an idle Apple M2 16 GB (`./target/release/nano-ai bench`;
 | Device | Prefill | Decode (Native MTP) | Memory (Steady / Peak) | Vision RAM (Text) | ANE |
 | --- | --- | --- | --- | --- | --- |
 | **Apple M2 (16 GB)** | `1,079.7 tok/s` | `112.5 tok/s` plain / `100.4 tok/s` Rust | ~1.30 GiB | `0 MiB` (`vision_loaded: false`) | Enabled |
-| **iPhone SE 3 (A15, 4 GB)** | `337.6 tok/s`¹ | **`44.4 tok/s`**¹ (`59/71` MTP accepted) | `1,269 MiB` / **`1,343 MiB`** | `0 MiB` (`vision_loaded: false`) | Enabled |
+| **iPhone SE 3 (A15, 4 GB)** | `264.6 tok/s`¹ | **`43.4 tok/s`**¹ (620-token Rust prompt) | `1,289 MiB` / **`1,342 MiB`** | `0 MiB` (`vision_loaded: false`) | Enabled |
 
-¹ iPhone figures are from the last verified on-device run; not re-measured 2026-12-16 (device bench blocked on Xcode provisioning re-auth — revoked certificate; re-authenticate the Apple ID in Xcode Settings → Accounts, then run `./ios/test-device.sh`). Memory figures likewise carried from the last verified runs. Optimization research/backlog: `docs/PERFORMANCE_RESEARCH_2026-12.md`; eval detail: `EVAL_REPORT.md`.
+¹ iPhone figures measured 2026-12-16 on the SE 3 via `./ios/test-device.sh` (xtool build/sign/install; model copy + console capture via devicectl — xtool has no file-copy). Warm run; a cold first run measured 110.9 tok/s prefill. M2 memory figure carried from the last verified run. Optimization research/backlog: `docs/PERFORMANCE_RESEARCH_2026-12.md`; eval detail: `EVAL_REPORT.md`.
 
 ### Quality Benchmarks (`scripts/bench.py`, Zstd-22 AWQ+GPTQ `1,108.43 MiB`)
 
@@ -61,7 +61,7 @@ crates/
   ios/       Static library (`aarch64-apple-ios`) bridging `NanoEngine` into Swift 6
 shaders/     Metal 4 shaders (`ops.metal`, `projection.metal`, `sampling.metal`, `vision.metal`, `mpp.metal`, `ane.metal`, `lora.metal`)
 scripts/     Benchmark suite (`bench.py` + `eval_mac.sh`), offline AWQ+GPTQ quantizer (`quantize.py`), Rust stdlib extractor (`extract_rust_nightly.py`)
-ios/         SwiftUI & headless benchmark app (`./ios/test-device.sh`)
+ios/         SwiftPM app (`Package.swift`, `xtool.yml`) & headless benchmark app (`./ios/test-device.sh` via xtool)
 models/      Unified single-file Zstd-22 artifact (`models/yowie-2b/yowie-2b.bin`)
 ```
 
@@ -100,7 +100,7 @@ cargo build --release -p nano-ai --offline
 # Full quality benchmark suite
 uv run --with datasets python3 scripts/bench.py --model models/yowie-2b/yowie-2b.bin
 
-# Build, deploy, and benchmark on an attached iPhone via devicectl
+# Build, deploy, and benchmark on an attached iPhone via xtool
 ./ios/test-device.sh
 ```
 
