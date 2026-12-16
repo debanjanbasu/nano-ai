@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build, deploy, and benchmark Yowie-2B on the attached iPhone SE 3 (A15, 4 GB).
 # Primary path: xtool — cargo builds the Rust staticlib, `xtool dev build`
-# (SwiftPM, ios/Package.swift) produces the signed IPA, `xtool install`/`launch`
+# (SwiftPM, ios/Package.swift) produces the unsigned IPA, `xtool install`/`launch`
 # talk to the device. Model artifact still goes via `xcrun devicectl device copy`
 # (xtool has no file-copy), and bench output is captured with devicectl's
 # `--console` (xtool launch streams no stdout).
@@ -27,7 +27,7 @@ echo "== Rust static lib build =="
 "$HOME/.cargo/bin/cargo" build --release --offline -p yowie-ios --target aarch64-apple-ios
 
 echo "== xtool build (SwiftPM -> signed IPA) =="
-(cd ios && xtool dev build --configuration release --sign --ipa)
+(cd ios && xtool dev build --configuration release --ipa)
 
 echo "== Install (xtool) =="
 xtool install --udid "$UDID" ios/xtool/Yowie.ipa
