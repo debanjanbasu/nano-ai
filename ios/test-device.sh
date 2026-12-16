@@ -13,7 +13,6 @@ command -v xtool >/dev/null 2>&1 || { echo "Error: xtool not found on PATH (brew
 if [[ -z "${UDID:-}" ]]; then
     UDID=$(xtool devices 2>/dev/null | grep -oE '[0-9A-F]{8}-[0-9A-F]{16}' | head -1 || true)
 fi
-UDID=${UDID:-$(xcrun devicectl list devices 2>/dev/null | grep "iPhone SE" | grep "available" | grep -oE '[0-9A-F]{8}-[0-9A-F]{16}' | head -1 || true)}
 if [[ -z "$UDID" ]]; then
     echo "Error: No connected iPhone SE detected. Connect via USB and ensure Developer Mode is enabled."
     echo "Or set UDID manually: UDID=00008110-001A44C63E10401E $0"
