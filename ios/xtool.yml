@@ -1,4 +1,5 @@
 version: 1
 bundleID: com.debanjanbasu.yowie
+iconPath: Resources/AppIcon.png
 entitlements:
   com.apple.developer.kernel.increased-memory-limit: true

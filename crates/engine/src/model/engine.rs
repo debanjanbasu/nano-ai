@@ -1,9 +1,9 @@
 use super::{
     AneState, AttentionWorkspace, CONV_CHANNELS, DiskCache, Error, FFN, FullAttentionCache,
-    GDN_HEADS, GDN_OUT_WIDTH, INITIAL_KV_CAPACITY, KV_HEADS, KvFormat, LAYERS, LORA_MAX_RANK,
+    GDN_HEADS, GDN_OUT_WIDTH, INITIAL_KV_CAPACITY, KvFormat, LAYERS, LORA_MAX_RANK,
     LT2_MAX_EXTRA_PASSES, LayerWeights, LoraKernels, Lt2Weights, MAX_VERIFY_TOKENS, MTP_MAX_DRAFTS,
     MTP_VOCAB_SLICE, MappedArtifact, MemoryProfile, MetalBuffer, MetalContext, MtpWeights,
-    YowieEngine, YowieOps, PRGRN_MAGIC, Path, ProjectionKernels, QSA_SUBBLOCKS_PER_PAGE,
+    YowieEngine, YowieOps, PRGRN_MAGIC, Path, ProjectionKernels,
     QsaNvmeKvStore, RecurrentState, SamplingKernels, ShaderLibrary, SignedHadamard512, Tokenizer,
     VOCAB, WIDTH, deterministic_signs, prompt_cache_key, thread, validate_tensor_shape,
 };
@@ -145,10 +145,6 @@ impl YowieEngine {
             profile.hot_kv_capacity as u32,
             parent,
         )?;
-        let centroid_i8 =
-            MetalBuffer::empty(dev, QSA_SUBBLOCKS_PER_PAGE * (KV_HEADS as usize) * 256)?;
-        let centroid_scales =
-            MetalBuffer::empty(dev, QSA_SUBBLOCKS_PER_PAGE * (KV_HEADS as usize) * 4)?;
 
         // 2048 partial rows (16.9 MiB, independent of context) let a 512-row prefill split 4 ways
         // and an 8-row verify 256 ways over a long prefix. `encode_forward_step` rejects blocks
@@ -243,8 +239,6 @@ impl YowieEngine {
             nvme_kv,
             hot_base_pos: 0,
             sparse_kv: None,
-            centroid_i8,
-            centroid_scales,
             yarn_factor: 1.0,
             kv_format,
             position: 0,

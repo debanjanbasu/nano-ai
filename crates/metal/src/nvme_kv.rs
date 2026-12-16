@@ -18,12 +18,15 @@ use std::fs::{File, OpenOptions};
 use std::os::unix::fs::FileExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSString, NSURL};
 use objc2_metal::{
-    MTLDevice as _, MTLIOCommandBuffer as _, MTLIOCommandQueue, MTLIOCommandQueueDescriptor,
+    MTLDevice as _, MTLIOCommandBuffer, MTLIOCommandQueue, MTLIOCommandQueueDescriptor,
     MTLIOCommandQueueType, MTLIOFileHandle, MTLIOPriority, MTLIOStatus,
 };
 
@@ -143,6 +146,8 @@ pub struct QsaNvmeKvStore {
     pub pages_spilled: u64,
     pub pages_fetched_nvme: u64,
     pub pages_hit_lru: u64,
+    /// Reusable staging scratch for `spill_pages_batched` (grown on demand, never shrunk).
+    spill_scratch: Vec<u8>,
 }
 
 impl QsaNvmeKvStore {
@@ -197,6 +202,7 @@ impl QsaNvmeKvStore {
             pages_spilled: 0,
             pages_fetched_nvme: 0,
             pages_hit_lru: 0,
+            spill_scratch: Vec::new(),
         })
     }
 
@@ -344,6 +350,92 @@ impl QsaNvmeKvStore {
         Ok(())
     }
 
+    /// Spill every page of one layer in a single `write_all_at` burst instead of one syscall per
+    /// K/V/tail per page. Pages are assumed contiguous (`page_ids[i] = page_ids[0] + i`) and each
+    /// `valid_tokens[i]` slots long, laid out back-to-back at `base_file_offset`. Reuses the
+    /// per-page tail-zeroing semantics of `spill_page` (a short page must not persist stale hot
+    /// bytes), records a `SpilledPage` per page, advances `next_file_offset`, and invalidates
+    /// `io_handle` if the file grew past it. `page_ids` must be non-empty.
+    pub fn spill_pages_batched(
+        &mut self,
+        full_layer_idx: usize,
+        page_ids: &[u32],
+        k_cache: &MetalBuffer,
+        v_cache: &MetalBuffer,
+        hot_slot_start: u32,
+        valid_tokens: u32,
+    ) -> crate::Result<()> {
+        debug_assert!(!page_ids.is_empty(), "spill_pages_batched requires >= 1 page");
+        let page_bytes = self.page_buffer_bytes();
+        let slot_bytes = self.slot_bytes();
+        let valid_tokens = valid_tokens.min(QSA_PAGE_TOKENS);
+        let valid_bytes = (valid_tokens as usize) * slot_bytes;
+        let tail_bytes = page_bytes - valid_bytes;
+        let n = page_ids.len();
+
+        // Stage every page's K + V (+ zeroed tail) into one reusable scratch buffer, then a
+        // single `write_all_at` per layer burst (one syscall instead of 4 per page).
+        let page_stride = 2 * page_bytes;
+        let total = page_stride * n;
+        let file_offset = self.next_file_offset;
+        // Clone the `File` handle (a cheap fd dup) so the write below does not hold a borrow on
+        // `self` while `spill_scratch` is mutably borrowed for staging.
+        let file = self.ensure_file()?.try_clone().map_err(|e| {
+            Error::InvalidArgument(format!("NVMe KV clone backing file failed: {e}"))
+        })?;
+        if self.spill_scratch.len() < total {
+            self.spill_scratch.resize(total, 0);
+        }
+        let staging = &mut self.spill_scratch[..total];
+        let src_off = hot_slot_start as usize * slot_bytes;
+        let (k_src, v_src) = unsafe {
+            (
+                &k_cache.as_slice::<u8>()[src_off..src_off + page_bytes * n],
+                &v_cache.as_slice::<u8>()[src_off..src_off + page_bytes * n],
+            )
+        };
+        for (i, chunk) in staging
+            .chunks_exact_mut(page_stride)
+            .enumerate()
+            .take(n)
+        {
+            let (k_dst, v_dst) = chunk.split_at_mut(page_bytes);
+            let k_in = &k_src[i * page_bytes..(i + 1) * page_bytes];
+            let v_in = &v_src[i * page_bytes..(i + 1) * page_bytes];
+            k_dst[..valid_bytes].copy_from_slice(&k_in[..valid_bytes]);
+            if tail_bytes > 0 {
+                k_dst[valid_bytes..].fill(0);
+            }
+            v_dst[..valid_bytes].copy_from_slice(&v_in[..valid_bytes]);
+            if tail_bytes > 0 {
+                v_dst[valid_bytes..].fill(0);
+            }
+        }
+
+        file.write_all_at(staging, file_offset)
+            .map_err(|e| Error::InvalidArgument(format!("NVMe KV batched write failed: {e}")))?;
+        self.next_file_offset += total as u64;
+
+        let layer = &mut self.layers[full_layer_idx];
+        for (i, &page_id) in page_ids.iter().enumerate() {
+            let idx = page_id as usize;
+            if layer.spilled.len() <= idx {
+                layer.spilled.resize(idx + 1, None);
+            }
+            layer.spilled[idx] = Some(SpilledPage {
+                page_id,
+                file_offset: file_offset + (i * page_stride) as u64,
+                valid_tokens,
+            });
+        }
+        self.pages_spilled += n as u64;
+        // Invalidate stale MTLIOFileHandle length if file grew past it.
+        if self.next_file_offset > self.io_handle_size {
+            self.io_handle = None;
+        }
+        Ok(())
+    }
+
     /// Score all spilled pages for `full_layer_idx` against the current rotated query `q_rot`
     /// (`[Q_HEADS=8, 256]`, grouped 4 Q-heads per KV-head) and return up to `top_k` page IDs in
     /// ascending chronological order, always pinning the first `QSA_SINK_PAGES` attention-sink pages.
@@ -476,10 +568,13 @@ impl QsaNvmeKvStore {
             return Ok(loaded_tokens);
         }
 
-        // Try direct NVMe -> Metal DMA via `MTLIOCommandQueue` for all missed pages in one batch!
+        // Try direct NVMe -> Metal DMA via `MTLIOCommandQueue` for all missed pages in one batch.
+        // Commit and register a completion handler; the handler flips an `AtomicBool` and the
+        // caller spins briefly on it (the engine async worker tolerates a short spin for the rare
+        // spilled page). If it has not fired within ~2 s, fall back to a blocking
+        // `waitUntilCompleted()` and mark MTLIO failed so the `pread` path below reloads the pages.
         self.refresh_io_handle();
-        let mut used_mtlio = false;
-        if let (Some(queue), Some(handle)) = (&self.io_queue, &self.io_handle) {
+        let used_mtlio = if let (Some(queue), Some(handle)) = (&self.io_queue, &self.io_handle) {
             let io_cmd = queue.commandBuffer();
             for &(slot_idx, meta) in &misses {
                 let dst_off = slot_idx * page_bytes;
@@ -500,12 +595,32 @@ impl QsaNvmeKvStore {
                     );
                 }
             }
-            io_cmd.commit();
-            io_cmd.waitUntilCompleted();
-            if io_cmd.status() == MTLIOStatus::Complete {
-                used_mtlio = true;
+            let done = std::sync::Arc::new(AtomicBool::new(false));
+            let done_cb = std::sync::Arc::clone(&done);
+            let handler = RcBlock::new(move |_: NonNull<ProtocolObject<dyn MTLIOCommandBuffer>>| {
+                done_cb.store(true, Ordering::Release);
+            });
+            // SAFETY: `handler` is a heap-retained block pointer Metal copies and invokes on
+            // completion; the closure only touches the captured `AtomicBool`, which outlives the
+            // block because `handler` is kept alive until after the bounded spin below.
+            unsafe {
+                io_cmd.addCompletedHandler(RcBlock::as_ptr(&handler).cast());
             }
-        }
+            io_cmd.commit();
+
+            // Bounded spin (~2 s) so we never block the engine worker indefinitely; on timeout,
+            // fall back to a blocking wait and treat MTLIO as failed (the `pread` path reloads).
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !done.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                std::hint::spin_loop();
+            }
+            if !done.load(Ordering::Acquire) {
+                io_cmd.waitUntilCompleted();
+            }
+                done.load(Ordering::Acquire) && io_cmd.status() == MTLIOStatus::Complete
+        } else {
+            false
+        };
 
         // Fallback to direct F_NOCACHE `pread` into shared Metal memory if MTLIO failed.
         if !used_mtlio {

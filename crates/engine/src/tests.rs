@@ -1041,6 +1041,67 @@ fn qsa_nvme_kv_spill_centroid_and_dma_fetch_roundtrip() {
 }
 
 #[test]
+#[expect(unsafe_code)]
+fn qsa_nvme_kv_batched_spill_matches_per_page_layout() {
+    if !gpu_available() {
+        return;
+    }
+    let ctx = MetalContext::new().unwrap();
+    let dev = ctx.device();
+    let page_bytes = QSA_PAGE_TOKENS as usize * KvFormat::Q4.token_bytes();
+
+    // One store spilled page-by-page, one spilled in a single batched burst.
+    let mut per_page = QsaNvmeKvStore::new(&ctx, 1, KvFormat::Q4, 256, None).unwrap();
+    let mut batched = QsaNvmeKvStore::new(&ctx, 1, KvFormat::Q4, 256, None).unwrap();
+
+    let num_pages = 4_usize;
+    let total_bytes = num_pages * page_bytes;
+    let mut k_raw = vec![0_u8; total_bytes];
+    let mut v_raw = vec![0_u8; total_bytes];
+    for (i, b) in k_raw.iter_mut().enumerate() {
+        *b = ((i * 29 + 5) % 251) as u8;
+    }
+    for (i, b) in v_raw.iter_mut().enumerate() {
+        *b = ((i * 41 + 13) % 241) as u8;
+    }
+    let k_buf = MetalBuffer::from_slice(dev, &k_raw).unwrap();
+    let v_buf = MetalBuffer::from_slice(dev, &v_raw).unwrap();
+
+    let page_ids: Vec<u32> = (0..num_pages as u32).collect();
+    for p in 0..num_pages {
+        per_page
+            .spill_page(0, p as u32, &k_buf, &v_buf, (p * QSA_PAGE_TOKENS as usize) as u32, QSA_PAGE_TOKENS)
+            .unwrap();
+    }
+    batched
+        .spill_pages_batched(0, &page_ids, &k_buf, &v_buf, 0, QSA_PAGE_TOKENS)
+        .unwrap();
+
+    assert_eq!(batched.pages_spilled, num_pages as u64);
+    let picked = batched.select_top_k_pages(0, &vec![0.1_f32; 8 * 256], num_pages as u32);
+    assert_eq!(picked, page_ids);
+
+    // Fetch every page from both stores and confirm byte-identical DMA into shared Metal memory.
+    let mut dst_k = MetalBuffer::empty(dev, total_bytes).unwrap();
+    let mut dst_v = MetalBuffer::empty(dev, total_bytes).unwrap();
+    batched
+        .fetch_pages_into(0, &picked, &mut dst_k, &mut dst_v)
+        .unwrap();
+    let mut dst2_k = MetalBuffer::empty(dev, total_bytes).unwrap();
+    let mut dst2_v = MetalBuffer::empty(dev, total_bytes).unwrap();
+    per_page
+        .fetch_pages_into(0, &picked, &mut dst2_k, &mut dst2_v)
+        .unwrap();
+    assert_eq!(unsafe { dst_k.as_slice::<u8>() }, unsafe { dst2_k.as_slice::<u8>() });
+    assert_eq!(unsafe { dst_v.as_slice::<u8>() }, unsafe { dst2_v.as_slice::<u8>() });
+    assert_eq!(unsafe { dst_k.as_slice::<u8>() }, k_raw.as_slice());
+    assert_eq!(unsafe { dst_v.as_slice::<u8>() }, v_raw.as_slice());
+
+    per_page.reset();
+    batched.reset();
+}
+
+#[test]
 fn mrope_system_one_confidence_and_ngram_drafter_invariants() {
     let img = EncodedImage {
         token_count: 4,

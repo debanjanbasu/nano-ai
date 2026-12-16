@@ -290,47 +290,79 @@ impl YowieEngine {
             |nvme_layer_idx: usize, cache: &FullAttentionCache| -> crate::Result<()> {
                 let sub_i8_bytes = (KV_HEADS as usize) * 256;
                 let sub_sc_bytes = (KV_HEADS as usize) * 4;
-                for p in 0..pages_to_spill {
-                    let slot = (p * page_toks) as u32;
-                    let mut batch = CommandBatch::new(&self.ctx)?;
-                    for sb in 0..QSA_SUBBLOCKS_PER_PAGE {
-                        self.ops.kv_page_centroid_at(
-                            &mut batch,
-                            &cache.k_cache,
-                            (&self.centroid_i8, sb * sub_i8_bytes),
-                            (&self.centroid_scales, sb * sub_sc_bytes),
-                            slot + (sb as u32) * QSA_SUBBLOCK_TOKENS,
-                            QSA_SUBBLOCK_TOKENS,
-                            self.kv_format,
-                        );
-                    }
-                    batch.commit_and_wait()?;
-                    let mut centroid = PageCentroid::default();
-                    unsafe {
-                        let qi = self.centroid_i8.as_slice::<i8>();
-                        let sc = self.centroid_scales.as_slice::<f32>();
+                // One batch for every page of this layer: each centroid kernel writes a disjoint
+                // scratch region (per-page i8 + scales slice), so the dispatches are independent
+                // and a single barrier after encoding suffices (serial batches already barrier
+                // per dispatch; the barrier cost is negligible next to the removed per-page
+                // commits and NVMe syscalls).
+                let page_i8_bytes = QSA_SUBBLOCKS_PER_PAGE * sub_i8_bytes;
+                let page_sc_bytes = QSA_SUBBLOCKS_PER_PAGE * sub_sc_bytes;
+                let scratch_i8 =
+                    MetalBuffer::empty(self.ctx.device(), page_i8_bytes * pages_to_spill)?;
+                let scratch_sc =
+                    MetalBuffer::empty(self.ctx.device(), page_sc_bytes * pages_to_spill)?;
+                let mut batch = CommandBatch::new(&self.ctx)?;
+                batch.independent(|b| -> crate::Result<()> {
+                    for p in 0..pages_to_spill {
+                        let slot = (p * page_toks) as u32;
                         for sb in 0..QSA_SUBBLOCKS_PER_PAGE {
-                            let i8_base = sb * sub_i8_bytes;
-                            let sc_base = sb * (KV_HEADS as usize);
+                            self.ops.kv_page_centroid_at(
+                                b,
+                                &cache.k_cache,
+                                (
+                                    &scratch_i8,
+                                    p * page_i8_bytes + sb * sub_i8_bytes,
+                                ),
+                                (
+                                    &scratch_sc,
+                                    p * page_sc_bytes + sb * sub_sc_bytes,
+                                ),
+                                slot + (sb as u32) * QSA_SUBBLOCK_TOKENS,
+                                QSA_SUBBLOCK_TOKENS,
+                                self.kv_format,
+                            );
+                        }
+                    }
+                    Ok(())
+                })?;
+                batch.commit_and_wait()?;
+
+                // Read back every page's centroids, then one batched NVMe write for the whole layer.
+                let mut centroids: Vec<PageCentroid> = Vec::with_capacity(pages_to_spill);
+                unsafe {
+                    let qi = scratch_i8.as_slice::<i8>();
+                    let sc = scratch_sc.as_slice::<f32>();
+                    for p in 0..pages_to_spill {
+                        let mut centroid = PageCentroid::default();
+                        for sb in 0..QSA_SUBBLOCKS_PER_PAGE {
+                            let i8_base = p * page_i8_bytes + sb * sub_i8_bytes;
+                            // `sc` is an f32 slice but the kernel bind offset is in bytes, so the
+                            // page term must be `page_sc_bytes / 4` floats (the sub-term already is).
+                            let sc_base = (p * page_sc_bytes + sb * sub_sc_bytes) / 4;
                             centroid.blocks[sb]
                                 .i8_vecs
                                 .copy_from_slice(&qi[i8_base..i8_base + sub_i8_bytes]);
                             centroid.blocks[sb].scales[0] = sc[sc_base];
                             centroid.blocks[sb].scales[1] = sc[sc_base + 1];
                         }
+                        centroids.push(centroid);
                     }
-                    let page_id = base_page_id + p as u32;
-                    self.nvme_kv
-                        .set_page_centroid(nvme_layer_idx, page_id, centroid);
-                    self.nvme_kv.spill_page(
-                        nvme_layer_idx,
-                        page_id,
-                        &cache.k_cache,
-                        &cache.v_cache,
-                        slot,
-                        QSA_PAGE_TOKENS,
-                    )?;
                 }
+                let page_ids: Vec<u32> = (0..pages_to_spill as u32)
+                    .map(|p| base_page_id + p)
+                    .collect();
+                for (p, centroid) in centroids.into_iter().enumerate() {
+                    self.nvme_kv
+                        .set_page_centroid(nvme_layer_idx, page_ids[p], centroid);
+                }
+                self.nvme_kv.spill_pages_batched(
+                    nvme_layer_idx,
+                    &page_ids,
+                    &cache.k_cache,
+                    &cache.v_cache,
+                    0,
+                    QSA_PAGE_TOKENS,
+                )?;
                 Ok(())
             };
 

@@ -1,9 +1,14 @@
 # yowie (`Yowie-2B`)
+![Yowie](assets/logo.svg#gh-light-mode-only)
+![Yowie](assets/logo-light.svg#gh-dark-mode-only)
 
-Native Rust and Metal 4 inference engine for **`Yowie-2B`** — an Apache-2.0 single-file multimodal model (24-layer hybrid language backbone + native 1-layer MTP speculative drafter + lazy 24-layer Vision Tower + single-pass System One + multimodal embeddings + embedded 248K tokenizer) running natively on Apple Silicon Macs and iPhones/iPads.
+Native Rust and Metal 4 inference engine for **`Yowie-2B`** — a dual-licensed (MIT OR Apache-2.0) single-file multimodal model (24-layer hybrid language backbone + native 1-layer MTP speculative drafter + lazy 24-layer Vision Tower + single-pass System One + multimodal embeddings + embedded 248K tokenizer) running natively on Apple Silicon Macs and iPhones/iPads.
 
 Targets macOS / iOS 27.3+ (Xcode 27.3+ SDKs), Metal 4 (`MSL 4.1`), Swift 6, and Apple7-family GPUs or newer (A14 / M1 and later; verified on Apple M2 16 GB and physical iPhone SE 3rd gen A15 4 GB).
 
+![Yowie promo artwork](assets/yowie-promo.jpg)
+
+*Promo artwork, kept for inspiration — illustrative only; the engine is pure Rust.*
 ## Architecture & Optimizations
 
 1. **Unified Single-File Zstd-22 Container (`PRGRN\0\0\x02`, `1,108.43 MiB`)**
@@ -14,7 +19,7 @@ Targets macOS / iOS 27.3+ (Xcode 27.3+ SDKs), Metal 4 (`MSL 4.1`), Swift 6, and 
 
 2. **Zero-Knob Defaults: Maximum Thinking & 1,048,576-Token (1M) Context**
   - **Always-On Maximum Thinking (no token budget):** Native reasoning blocks run uninterrupted until EOS on all devices, paired with DRY-C verbatim-loop detection and boundary-aligned think-block closing when thinking spirals. Generation always runs to the full 1M context ceiling; CLI and HTTP server are both uncapped by default (max-context mode), honoring only an explicit client `max_tokens` when sent (`finish_reason="length"` then, or at context-full).
-   - **Full 1M Context via NVMe QSA Overflow:** Canvas 3D M-RoPE + Dynamic YaRN scaling + Hadamard-256 rotated Q4/Q8/F16 hot KV cache in unified RAM (`32K` hot on Mac, `4K` hot on 4 GB iPhone) spilling older 64-token pages to NVMe via `MTLIOCommandQueue` + `F_NOCACHE` with RAM-resident INT8 page centroids for top-K sparse DMA retrieval up to **`1,048,576` tokens**.
+   - **Full 1M Context via NVMe QSA Overflow:** Canvas 3D M-RoPE + Dynamic YaRN scaling + Hadamard-256 rotated Q4/Q8/F16 hot KV cache in unified RAM (`512K` hot on Mac, `4K` hot on 4 GB iPhone) spilling older 64-token pages to NVMe via `MTLIOCommandQueue` + `F_NOCACHE` with RAM-resident INT8 page centroids for top-K sparse DMA retrieval up to **`1,048,576` tokens**.
    - **Native MTP Speculative Decoding:** Lossless Leviathan rejection sampling verifying 2 chained MTP drafts (`T = 3` fused `int4_mv_3`, `int4_mv3_3`, `int4_mv_gdn_3`, `int4_mv_swiglu_3` kernels, with `int4_mv_4` ready for 4-row batches and fused K/V-only MTP prefill), seamlessly falling back to adaptive N-gram speculation during spilled long contexts.
 
 3. **All Apple Silicon Compute Units**

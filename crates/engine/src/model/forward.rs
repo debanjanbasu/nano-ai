@@ -85,39 +85,60 @@ impl YowieEngine {
             k_norm_at,
         } = lw.mixer
         {
-            let (q_mat, q_rot) = self.artifact.matrix_at(q);
-            let (k_mat, k_rot) = self.artifact.matrix_at(k);
-            let (v_mat, v_rot) = self.artifact.matrix_at(v);
-            if !q_rot
-                && !k_rot
-                && !v_rot
-                && let (AnyMatrix::Int4(qm), AnyMatrix::Int4(km), AnyMatrix::Int4(vm)) =
-                    (q_mat, k_mat, v_mat)
-            {
-                self.proj.int4_matmul_concat3(
+            // ANE attention projections when available: Q/K/V before the attention block,
+            // O after it (see `encode_layer_attn_o`). Falls back to the GPU path otherwise.
+            let ane_attn = ane_offload.as_ref().is_some_and(|a| {
+                a.attn_ready() && tokens >= ANE_MIN_ROWS && !speculative_verify && !has_lora
+            });
+            let ane_qkv_done = if let Some(ane) = ane_offload.as_ref().filter(|_| ane_attn) {
+                ane.encode_layer_attn_qkv(
                     batch,
-                    qm,
-                    km,
-                    vm,
+                    &self.artifact,
+                    layer,
                     &self.normed,
                     &self.attn_qg,
                     &self.attn_k,
                     &self.attn_v,
                     tokens_u32,
-                );
-            } else if !q_rot && !k_rot && !v_rot {
-                batch.independent(|batch| {
-                    self.proj
-                        .matmul(batch, q_mat, &self.normed, &self.attn_qg, tokens_u32)?;
-                    self.proj
-                        .matmul(batch, k_mat, &self.normed, &self.attn_k, tokens_u32)?;
-                    self.proj
-                        .matmul(batch, v_mat, &self.normed, &self.attn_v, tokens_u32)
-                })?;
+                )?
             } else {
-                self.project_layer_matrix(batch, q, &self.normed, &self.attn_qg, tokens_u32)?;
-                self.project_layer_matrix(batch, k, &self.normed, &self.attn_k, tokens_u32)?;
-                self.project_layer_matrix(batch, v, &self.normed, &self.attn_v, tokens_u32)?;
+                false
+            };
+            if !ane_qkv_done {
+                let (q_mat, q_rot) = self.artifact.matrix_at(q);
+                let (k_mat, k_rot) = self.artifact.matrix_at(k);
+                let (v_mat, v_rot) = self.artifact.matrix_at(v);
+                if !q_rot
+                    && !k_rot
+                    && !v_rot
+                    && let (AnyMatrix::Int4(qm), AnyMatrix::Int4(km), AnyMatrix::Int4(vm)) =
+                        (q_mat, k_mat, v_mat)
+                {
+                    self.proj.int4_matmul_concat3(
+                        batch,
+                        qm,
+                        km,
+                        vm,
+                        &self.normed,
+                        &self.attn_qg,
+                        &self.attn_k,
+                        &self.attn_v,
+                        tokens_u32,
+                    );
+                } else if !q_rot && !k_rot && !v_rot {
+                    batch.independent(|batch| {
+                        self.proj
+                            .matmul(batch, q_mat, &self.normed, &self.attn_qg, tokens_u32)?;
+                        self.proj
+                            .matmul(batch, k_mat, &self.normed, &self.attn_k, tokens_u32)?;
+                        self.proj
+                            .matmul(batch, v_mat, &self.normed, &self.attn_v, tokens_u32)
+                    })?;
+                } else {
+                    self.project_layer_matrix(batch, q, &self.normed, &self.attn_qg, tokens_u32)?;
+                    self.project_layer_matrix(batch, k, &self.normed, &self.attn_k, tokens_u32)?;
+                    self.project_layer_matrix(batch, v, &self.normed, &self.attn_v, tokens_u32)?;
+                }
             }
             if has_lora {
                 self.apply_lora_if_active(
@@ -258,7 +279,14 @@ impl YowieEngine {
                 );
             }
 
-            self.project_layer_matrix(batch, o, &self.attn_out, &self.branch, tokens_u32)?;
+            let ane_o_done = if let Some(ane) = ane_offload.as_ref().filter(|_| ane_qkv_done) {
+                ane.encode_layer_attn_o(batch, &self.attn_out, &self.branch, tokens_u32)?
+            } else {
+                false
+            };
+            if !ane_o_done {
+                self.project_layer_matrix(batch, o, &self.attn_out, &self.branch, tokens_u32)?;
+            }
             if has_lora {
                 self.apply_lora_if_active(
                     batch,

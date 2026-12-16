@@ -216,11 +216,14 @@ impl MemoryProfile {
         let peak =
             |bytes_per_token: usize, tokens: usize| (bytes_per_token * tokens) as u64 * 3 / 2;
         let roomy = budget_bytes >= 6 << 30;
-        // Roomy (Mac-class) hot ring spans 128k tokens in Q4 (~452 MiB worst case) so
-        // long-context prefill/decode on Macs never enters the spill path (which commits
-        // and synchronizes per chunk); phones keep the 4,096-token ring and spill to NVMe.
-        let hot_kv_capacity = if roomy { 131_072 } else { 4_096 };
-        let lm_q8 = peak(12 * KvFormat::Q8.token_bytes(), hot_kv_capacity);
+        // Roomy (Mac-class) hot ring spans 512k tokens in Q4 (~1.7 GiB worst case) so
+        // contexts up to 512k stay hot without NVMe spill; phones keep the 4,096-token ring
+        // and spill to NVMe automatically up to 1,048,576 tokens.
+        let hot_kv_capacity = if roomy { 524_288 } else { 4_096 };
+        // Q8 precision is decided by the Q8 window (kv_q8_max_tokens), not the full ring size,
+        // so short contexts keep Q8 quality even when the ring is large.
+        let q8_window = hot_kv_capacity.min(32_768);
+        let lm_q8 = peak(12 * KvFormat::Q8.token_bytes(), q8_window);
         Self {
             budget_bytes,
             prefill_rows: if roomy { 512 } else { 128 },
@@ -231,7 +234,7 @@ impl MemoryProfile {
             },
             kv_q8_max_tokens: {
                 let mut threshold = 1024usize;
-                while threshold * 2 <= hot_kv_capacity.min(32_768)
+                while threshold * 2 <= q8_window
                     && peak(12 * KvFormat::Q8.token_bytes(), threshold * 2) <= budget_bytes / 4
                 {
                     threshold *= 2;
@@ -323,8 +326,6 @@ pub struct YowieEngine {
     nvme_kv: QsaNvmeKvStore,
     hot_base_pos: usize,
     sparse_kv: Option<(MetalBuffer, MetalBuffer)>,
-    centroid_i8: MetalBuffer,
-    centroid_scales: MetalBuffer,
     yarn_factor: f32,
     kv_format: KvFormat,
     position: usize,

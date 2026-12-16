@@ -180,6 +180,12 @@ async fn run_bench(args: &[String]) -> yowie_engine::Result<()> {
             "rust_pieces": rust_pieces,
             "rust_drafted": rust_code.drafted_tokens,
             "rust_accepted": rust_code.accepted_tokens,
+            "plain_decode_encode_ms": (plain.decode_encode_ms * 10.0).round() / 10.0,
+            "plain_decode_cpu_ms": (plain.decode_cpu_ms * 10.0).round() / 10.0,
+            "plain_decode_dispatches": plain.decode_dispatches,
+            "rust_decode_encode_ms": (rust_code.decode_encode_ms * 10.0).round() / 10.0,
+            "rust_decode_cpu_ms": (rust_code.decode_cpu_ms * 10.0).round() / 10.0,
+            "rust_decode_dispatches": rust_code.decode_dispatches,
     });
     if is_synth {
         report["synthetic"] = serde_json::json!(true);
