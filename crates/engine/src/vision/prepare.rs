@@ -149,7 +149,7 @@ pub struct EncodedImage {
 /// Compute 3D M-RoPE `[t, h, w, 0]` positions for a multimodal token sequence.
 ///
 /// Handles `<|vision_start|> <|image_pad|>... <|vision_end|>` spans and returns
-/// `(flat_positions_4xN, rope_delta)` for `NanoOps::prepare_attention(Rope::Canvas)`.
+/// `(flat_positions_4xN, rope_delta)` for `YowieOps::prepare_attention(Rope::Canvas)`.
 #[must_use]
 pub fn compute_mrope_positions(token_ids: &[u32], images: &[EncodedImage]) -> (Vec<u32>, i32) {
     let total_tokens = token_ids.len();

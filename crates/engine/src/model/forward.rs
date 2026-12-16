@@ -1,11 +1,11 @@
 use super::{
     ANE_MAX_ROWS, ANE_MIN_ROWS, AneFfnOffload, AneState, AnyMatrix, BufferCopyRequest,
     CommandBatch, EPSILON, Error, FFN, FULL_INTERVAL, Instant, LAYERS, LT2_END_LAYER,
-    LT2_START_LAYER, LoraTarget, MAX_VERIFY_TOKENS, MetalBuffer, Mixer, NanoEngine,
+    LT2_START_LAYER, LoraTarget, MAX_VERIFY_TOKENS, MetalBuffer, Mixer, YowieEngine,
     QSA_DEFAULT_TOP_K_PAGES, QSA_PAGE_TOKENS, ROPE_THETA, Rope, VOCAB, WIDTH,
 };
 
-impl NanoEngine {
+impl YowieEngine {
     /// Encode a forward step and await GPU completion asynchronously without blocking the worker thread.
     pub(super) async fn forward_step_async(
         &mut self,
@@ -339,7 +339,7 @@ impl NanoEngine {
                         &self.raw_beta,
                         tokens_u32,
                     );
-                    Ok::<(), nano_metal::Error>(())
+                    Ok::<(), yowie_metal::Error>(())
                 })?;
             } else {
                 self.project_layer_matrix(batch, qkv, &self.normed, qkv_dst, tokens_u32)?;

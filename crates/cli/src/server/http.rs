@@ -21,13 +21,13 @@ pub(super) fn decode_request_body(
         return Ok(body);
     }
     let dict = if enc.eq_ignore_ascii_case("zstd-dict") {
-        nano_engine::artifact::http_zstd_dict()
+        yowie_engine::artifact::http_zstd_dict()
     } else if enc.eq_ignore_ascii_case("zstd") {
         &[]
     } else {
         return Ok(body);
     };
-    nano_engine::artifact::zstd_decompress_with_dict(&body, dict, MAX_HTTP_BODY_BYTES)
+    yowie_engine::artifact::zstd_decompress_with_dict(&body, dict, MAX_HTTP_BODY_BYTES)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
 }
 
@@ -58,16 +58,16 @@ pub(super) fn encode_json_payload(
 ) -> Result<(Vec<u8>, Option<&'static str>), serde_json::Error> {
     let payload = serde_json::to_vec(body)?;
     if encoding_acceptable(accept_encoding, "zstd-dict")
-        && let Ok(compressed) = nano_engine::artifact::zstd_compress_with_dict(
+        && let Ok(compressed) = yowie_engine::artifact::zstd_compress_with_dict(
             &payload,
-            nano_engine::artifact::http_zstd_dict(),
+            yowie_engine::artifact::http_zstd_dict(),
             3,
         )
     {
         return Ok((compressed, Some("zstd-dict")));
     }
     if encoding_acceptable(accept_encoding, "zstd")
-        && let Ok(compressed) = nano_engine::artifact::zstd_compress_with_dict(&payload, &[], 3)
+        && let Ok(compressed) = yowie_engine::artifact::zstd_compress_with_dict(&payload, &[], 3)
     {
         return Ok((compressed, Some("zstd")));
     }
@@ -113,8 +113,8 @@ impl From<std::io::Error> for ReadHttpError {
 /// Map an engine error to an HTTP response: `InvalidArgument` is the client's
 /// fault (400 with its message); anything else is a 500 whose details stay in
 /// the server log.
-pub(super) fn engine_error_body(e: &nano_engine::Error) -> (&'static str, serde_json::Value) {
-    if let nano_engine::Error::InvalidArgument(msg) = e {
+pub(super) fn engine_error_body(e: &yowie_engine::Error) -> (&'static str, serde_json::Value) {
+    if let yowie_engine::Error::InvalidArgument(msg) = e {
         return (
             "400 Bad Request",
             serde_json::json!({"error": {"message": msg.clone(), "type": "invalid_request_error"}}),

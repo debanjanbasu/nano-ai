@@ -1,11 +1,11 @@
-//! Quantization and packing codec for `nano-ai`:
+//! Quantization and packing codec for `yowie`:
 //! - `INT4_G64` group-64 affine 4-bit (`codes` two per byte + `half2` `(scale, bias)`)
 //! - `INT3_G64` 2+1 bit-plane ternary
 //! - `INT8_ROW` symmetric per-row int8
 //! - Deterministic 512-block signed-Hadamard transform (FWHT)
 
 use half::f16;
-use nano_metal::projection::{HADAMARD_512, INT3_GROUP_BYTES};
+use yowie_metal::projection::{HADAMARD_512, INT3_GROUP_BYTES};
 use std::simd::f32x16;
 
 /// Deterministic ±1 signs for `columns` (a multiple of 512) using `SplitMix64` seeded with `columns`.

@@ -3,7 +3,7 @@
 //!   `48 × 48` bilinear `pos_embed` with `align_corners = true`, `patch = 16`, `spatial_merge = 2`)
 //! - 2×2 Spatial Merger (`LayerNorm(1024)` -> `[N/4, 4096]` -> `fc1(4096→4096, gelu_erf)` -> `fc2(4096→2048)`)
 //! - True `MGVB` (`≤ 512` tokens: `8` global + `64` region + `440` fine) for `Yowie-2B`
-//! - 3D M-RoPE position builder (`[t, h, w, 0]`) for `NanoOps::prepare_attention(Rope::Canvas)`
+//! - 3D M-RoPE position builder (`[t, h, w, 0]`) for `YowieOps::prepare_attention(Rope::Canvas)`
 
 mod forward;
 mod mgvb;
@@ -12,7 +12,7 @@ mod prepare;
 pub use forward::VisionEncoder;
 pub use prepare::{EncodedImage, PreparedImage, compute_mrope_positions};
 
-use nano_metal::vision::VISION_WIDTH;
+use yowie_metal::vision::VISION_WIDTH;
 
 pub(crate) const PATCH_SIZE: usize = 16;
 pub(crate) const SPATIAL_MERGE: usize = 2;

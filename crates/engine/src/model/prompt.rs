@@ -1,6 +1,6 @@
-use super::{BufferCopyRequest, CommandBatch, EPSILON, NanoEngine, Rope, WIDTH, block_on_future};
+use super::{BufferCopyRequest, CommandBatch, EPSILON, YowieEngine, Rope, WIDTH, block_on_future};
 
-impl NanoEngine {
+impl YowieEngine {
     /// Format a single-turn user prompt using `Yowie-2B`'s chat template (maximum thinking enabled).
     #[must_use]
     pub fn format_chat_prompt(prompt: &str) -> String {

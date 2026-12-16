@@ -2,7 +2,7 @@
 
 ## Local Mac hardware bench — measured 2026-12-16
 Machine: Apple M2 16 GB (macOS), artifact `models/yowie-2b/yowie-2b.bin` (1,108.43 MiB), ANE + MTP on.
-Command: `./target/release/nano-ai bench` (built from `bf935b6`; full run ~4 s).
+Command: `./target/release/yowie bench` (built from `bf935b6`; full run ~4 s).
 
 | Metric | Measured this run | README claim (unmeasured this session) |
 |---|---|---|
@@ -48,6 +48,6 @@ SWE-bench Verified: Claude Opus 4.5 79.2% (llmbenchmark.ai). GPQA Diamond: GPT-6
 ## Reproduce
 ```sh
 ./scripts/eval_mac.sh                # hardware bench + greedy determinism assert
-./target/release/nano-ai bench       # same hardware bench, JSON
+./target/release/yowie bench       # same hardware bench, JSON
 uv run --with datasets python3 scripts/bench.py --gsm8k 10 --rust 10 --ts 10  # quality (greedy now)
 ```

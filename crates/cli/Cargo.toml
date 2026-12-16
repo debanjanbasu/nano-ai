@@ -1,5 +1,5 @@
 [package]
-name = "nano-ai"
+name = "yowie"
 version = "0.1.0"
 description = "Native Apple Silicon Metal 4 inference CLI & server for Yowie-2B"
 edition.workspace = true
@@ -11,7 +11,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-nano-engine = { path = "../engine" }
+yowie-engine = { path = "../engine" }
 serde_json = { workspace = true, features = ["preserve_order"] }
 console.workspace = true
 termimad.workspace = true

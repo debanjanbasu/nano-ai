@@ -22,20 +22,20 @@ echo "Using device: $UDID"
 
 PROMPT=${PROMPT:-'Write a concise Rust function `fn binary_search<T: Ord>(s: &[T], target: &T) -> Option<usize>`.'}
 
-BID=com.debanjanbasu.nanoai
+BID=com.debanjanbasu.yowie
 echo "== Rust static lib build =="
-"$HOME/.cargo/bin/cargo" build --release --offline -p nano-ios --target aarch64-apple-ios
+"$HOME/.cargo/bin/cargo" build --release --offline -p yowie-ios --target aarch64-apple-ios
 
 echo "== xtool build (SwiftPM -> signed IPA) =="
 (cd ios && xtool dev build --configuration release --sign --ipa)
 
 echo "== Install (xtool) =="
-xtool install --udid "$UDID" ios/xtool/NanoAI.ipa
+xtool install --udid "$UDID" ios/xtool/Yowie.ipa
 
 # xtool rewrites the bundle id with an XTL-team prefix; resolve the real id.
 BID=$(xcrun devicectl device info apps --device "$UDID" 2>/dev/null \
-    | grep -oE '[A-Za-z0-9-]+-[A-Z0-9]{10}\.[A-Za-z0-9.-]*com\.debanjanbasu\.nanoai' | tail -1)
-[[ -n "$BID" ]] || { echo "Error: NanoAI not found among installed apps."; exit 1; }
+    | grep -oE '[A-Za-z0-9-]+-[A-Z0-9]{10}\.[A-Za-z0-9.-]*com\.debanjanbasu\.yowie' | tail -1)
+[[ -n "$BID" ]] || { echo "Error: Yowie not found among installed apps."; exit 1; }
 echo "Installed bundle id: $BID"
 
 echo "== Single-file Yowie-2B artifact (copied when updated or missing) =="

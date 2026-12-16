@@ -1,10 +1,10 @@
 use super::{
-    Error, FENCE_BARE_ID, FENCE_NEWLINE_ID, MetalBuffer, NanoEngine, Rope, SCORE_ROWS,
+    Error, FENCE_BARE_ID, FENCE_NEWLINE_ID, MetalBuffer, YowieEngine, Rope, SCORE_ROWS,
     THINK_END_ID, THINK_START_ID, TOOL_CALL_START_ID, TokenScore, VOCAB, block_on_future,
     row_score, thread,
 };
 
-impl NanoEngine {
+impl YowieEngine {
     /// Teacher-forced scoring of `ids` from an empty context, one entry per position. Backs the
     /// `OpenAI` `/v1/completions` `echo` + `logprobs` mode that evaluation harnesses use.
     pub fn score_tokens(&mut self, ids: &[u32]) -> crate::Result<Vec<TokenScore>> {

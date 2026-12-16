@@ -3,12 +3,12 @@ use super::{
     GDN_HEADS, GDN_OUT_WIDTH, INITIAL_KV_CAPACITY, KV_HEADS, KvFormat, LAYERS, LORA_MAX_RANK,
     LT2_MAX_EXTRA_PASSES, LayerWeights, LoraKernels, Lt2Weights, MAX_VERIFY_TOKENS, MTP_MAX_DRAFTS,
     MTP_VOCAB_SLICE, MappedArtifact, MemoryProfile, MetalBuffer, MetalContext, MtpWeights,
-    NanoEngine, NanoOps, PRGRN_MAGIC, Path, ProjectionKernels, QSA_SUBBLOCKS_PER_PAGE,
+    YowieEngine, YowieOps, PRGRN_MAGIC, Path, ProjectionKernels, QSA_SUBBLOCKS_PER_PAGE,
     QsaNvmeKvStore, RecurrentState, SamplingKernels, ShaderLibrary, SignedHadamard512, Tokenizer,
     VOCAB, WIDTH, deterministic_signs, prompt_cache_key, thread, validate_tensor_shape,
 };
 
-impl NanoEngine {
+impl YowieEngine {
     pub const DEFAULT_SYSTEM_PROMPT: &'static str = "You are a helpful assistant.";
 
     /// Open the single-file `Yowie-2B` artifact, sizing every buffer for this device's memory budget.
@@ -36,7 +36,7 @@ impl NanoEngine {
         let ctx = MetalContext::new()?;
         let shaders = ShaderLibrary::new(ctx.device())?;
         let proj = ProjectionKernels::new(&shaders)?;
-        let ops = NanoOps::new(&shaders)?;
+        let ops = YowieOps::new(&shaders)?;
         let sampling = SamplingKernels::new(&ctx, &shaders, VOCAB, MAX_VERIFY_TOKENS)?;
         let lora_kernels = LoraKernels::new(&shaders)?;
         let artifact = MappedArtifact::open_region(&ctx, model_path, PRGRN_MAGIC, "lm")?;

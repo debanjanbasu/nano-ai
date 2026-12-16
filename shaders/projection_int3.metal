@@ -129,7 +129,7 @@ template<uint T>
         #pragma clang loop unroll(full)
         for (uint t = 0; t < T; ++t) {
             if (lane == r * T + t && t < tokens && first_row + r < rows) {
-                output[ulong(t) * rows + first_row + r] = nano_silu(acc[r * T + t]) * acc[(2 + r) * T + t];
+                output[ulong(t) * rows + first_row + r] = yowie_silu(acc[r * T + t]) * acc[(2 + r) * T + t];
             }
         }
     }
@@ -368,7 +368,7 @@ template<uint SPLIT>
                     tg += shared[s * 64 + idx];
                     tu += shared[(split + s) * 64 + idx];
                 }
-                output[ulong(t) * rows + first_row + col] = nano_silu(tg) * tu;
+                output[ulong(t) * rows + first_row + col] = yowie_silu(tg) * tu;
             }
         }
     }

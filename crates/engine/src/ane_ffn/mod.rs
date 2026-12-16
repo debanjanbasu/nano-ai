@@ -1,7 +1,7 @@
 //! Apple Neural Engine ("ANE") `SwiGLU` FFN offload for `Yowie-2B` (`WIDTH = 2048`, `FFN = 6144`).
 //!
 //! - Compiles a MIL program (`program(1.3)`) with functions `ffn256` and `ffn512` in a background
-//!   thread at engine startup (`<user cache dir>/nano-ai-yowie-2b-ffn/<hash>/`).
+//!   thread at engine startup (`<user cache dir>/yowie-2b-ffn/<hash>/`).
 //! - Stages `INT4_G64` or `INT3_G64` `gate_proj`, `up_proj`, and `down_proj` into fp16 `IOSurface`
 //!   weight sets (their exact dequantized values) while the ANE evaluates the previous layer.
 //! - Uses `MTLSharedEvent` GPU->ANE (`ready`) and ANE->GPU (`done`) handoffs so no host thread
@@ -19,8 +19,8 @@ pub use vision::{VisionAneOffload, VisionAneState};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use nano_metal::ane::{Handoff, Program, SurfaceLayout};
-use nano_metal::buffer::MetalBuffer;
+use yowie_metal::ane::{Handoff, Program, SurfaceLayout};
+use yowie_metal::buffer::MetalBuffer;
 
 pub(super) const COMPILE_LIMIT: Duration = Duration::from_secs(120);
 pub(super) const JOB_BOUND: Duration = Duration::from_secs(2);

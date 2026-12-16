@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use nano_metal::projection::INT3_GROUP_BYTES;
+use yowie_metal::projection::INT3_GROUP_BYTES;
 use sha2::{Digest as _, Sha256};
 
 use crate::Error;

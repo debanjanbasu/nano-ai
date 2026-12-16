@@ -9,8 +9,8 @@
 
 use std::path::Path;
 
-use nano_metal::context::MetalContext;
-use nano_metal::lora::{LORA_MAX_RANK, LoraMatrix};
+use yowie_metal::context::MetalContext;
+use yowie_metal::lora::{LORA_MAX_RANK, LoraMatrix};
 
 use crate::Error;
 use crate::artifact::{LORA_MAGIC, MappedArtifact, PRGRN_MAGIC, TensorDtype};

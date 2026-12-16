@@ -24,9 +24,9 @@ use std::thread::JoinHandle;
 use std::time::SystemTime;
 
 use memmap2::Mmap;
-use nano_metal::buffer::MetalBuffer;
-use nano_metal::context::MetalContext;
-use nano_metal::ops::KvFormat;
+use yowie_metal::buffer::MetalBuffer;
+use yowie_metal::context::MetalContext;
+use yowie_metal::ops::KvFormat;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
@@ -505,7 +505,7 @@ mod tests {
     #[test]
     fn evict_prefers_oldest_unpinned_over_newer_pinned() {
         let dir = std::env::temp_dir().join(format!(
-            "nano_prompt_cache_evict_{}_{}",
+            "yowie_prompt_cache_evict_{}_{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)

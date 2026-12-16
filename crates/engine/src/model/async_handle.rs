@@ -1,4 +1,4 @@
-//! Tokio worker + thread-safe handle around the single-threaded [`NanoEngine`]: the engine owns
+//! Tokio worker + thread-safe handle around the single-threaded [`YowieEngine`]: the engine owns
 //! Metal objects that cannot cross threads, so all requests go through one worker's command
 //! queue while callers hold cloneable, `Send` handles.
 
@@ -8,7 +8,7 @@ use std::path::Path;
 use std::task::Poll;
 
 use super::GenerationReport;
-use super::NanoEngine;
+use super::YowieEngine;
 use crate::Error;
 use crate::sampler::SamplingParams;
 use crate::system_one::{SystemOneRequest, SystemOneResponse};
@@ -109,7 +109,7 @@ enum AsyncEngineCommand {
     },
 }
 
-/// Thread-safe `Clone + Send + Sync` Tokio async handle to a dedicated `NanoEngine` worker.
+/// Thread-safe `Clone + Send + Sync` Tokio async handle to a dedicated `YowieEngine` worker.
 ///
 /// Runs a single-threaded Tokio runtime that awaits non-blocking GPU completions and shares `PrefixCache`.
 #[derive(Clone)]
@@ -120,14 +120,14 @@ pub struct AsyncEngineHandle {
 }
 
 impl AsyncEngineHandle {
-    /// Open `NanoEngine` on a dedicated async worker thread and return a cloneable `AsyncEngineHandle`.
+    /// Open `YowieEngine` on a dedicated async worker thread and return a cloneable `AsyncEngineHandle`.
     pub async fn open(model_path: &Path) -> crate::Result<Self> {
         let path_buf = model_path.to_path_buf();
         let (tx, mut rx) = tokio::sync::mpsc::channel::<AsyncEngineCommand>(64);
         let (init_tx, init_rx) =
             tokio::sync::oneshot::channel::<crate::Result<(String, serde_json::Value)>>();
         std::thread::Builder::new()
-            .name("nano-engine-tokio-worker".into())
+            .name("yowie-engine-tokio-worker".into())
             .spawn(move || {
                 let rt = match tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -139,7 +139,7 @@ impl AsyncEngineHandle {
                         return;
                     }
                 };
-                let mut engine = match NanoEngine::open(&path_buf) {
+                let mut engine = match YowieEngine::open(&path_buf) {
                     Ok(eng) => {
                         let _ = init_tx.send(Ok((eng.device_name(), eng.ane_status())));
                         eng

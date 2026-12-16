@@ -1,14 +1,14 @@
 use std::path::PathBuf;
 
 use console::Style;
-use nano_engine::model::AsyncEngineHandle;
+use yowie_engine::model::AsyncEngineHandle;
 
 use super::http::{ReadHttpError, is_loopback_host, read_http_request, write_json_response};
 use super::routes::handle_request;
 use crate::DEFAULT_MODEL_PATH;
 
 /// Start the OpenAI-compatible HTTP server for `Yowie-2B`.
-pub async fn run_serve(args: &[String]) -> nano_engine::Result<()> {
+pub async fn run_serve(args: &[String]) -> yowie_engine::Result<()> {
     const READ_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
     let mut model_path = PathBuf::from(DEFAULT_MODEL_PATH);
@@ -24,7 +24,7 @@ pub async fn run_serve(args: &[String]) -> nano_engine::Result<()> {
             "--host" => host = crate::cli::flag_value(args, &mut idx, "--host")?.to_owned(),
             "--port" => port = crate::cli::flag_value_parse(args, &mut idx, "--port")?,
             other => {
-                return Err(nano_engine::Error::InvalidArgument(format!(
+                return Err(yowie_engine::Error::InvalidArgument(format!(
                     "unknown serve option {other:?}"
                 )));
             }
@@ -32,7 +32,7 @@ pub async fn run_serve(args: &[String]) -> nano_engine::Result<()> {
     }
 
     if !is_loopback_host(&host) {
-        return Err(nano_engine::Error::InvalidArgument(format!(
+        return Err(yowie_engine::Error::InvalidArgument(format!(
             "--host {host:?} is not loopback: this server is loopback-only \
              (it only permits loopback Host headers), so a non-loopback bind \
              can never serve ordinary requests"

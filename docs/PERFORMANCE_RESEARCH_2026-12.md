@@ -78,7 +78,7 @@ Apple docs: [Running inline ML operations in a shader with Metal 4](https://deve
 
 **Expected gain / measurement:** removes one full weight-sized memory pass per prefill GEMM;
 prefill-bound (M2 1,499 → est. 10–30% prefill, unmeasured — do not trust without a run).
-Measure: `nano-ai bench` prefill tok/s on M2 + `./ios/test-device.sh` on SE, before/after, same
+Measure: `yowie bench` prefill tok/s on M2 + `./ios/test-device.sh` on SE, before/after, same
 artifact. **Effort/risk:** high (new container layout for weights + converter changes) / medium
 (parity risk vs AWQ+GPTQ semantics; `INT3_G64` 3.5 bpw has no native TensorOps equivalent and
 would stay on the dequant path). **SDK/OS:** Xcode 27 SDK compiles it now; runtime formats need
@@ -202,7 +202,7 @@ tower (already has `VisionAneOffload`, `crates/engine/src/ane_ffn/vision.rs`). A
 compute, but the repo's auto-calibration (`ane_ffn/mod.rs:8-10`) already gates on measured speed,
 so any expansion must pass the same `rel_err ≤ 0.01` + speed check.
 
-**Expected gain / measurement:** prefill-only; measure `nano-ai bench` prefill + ANE status JSON
+**Expected gain / measurement:** prefill-only; measure `yowie bench` prefill + ANE status JSON
 (`ffn.rs:348-359` reports per-layer gpu/ane ms). **Effort/risk:** medium / medium (private API
 risk — Apple can break it any OS; the repo already treats it as best-effort with GPU fallback).
 **SDK/OS:** works on SE today (it is enabled there per README).
@@ -250,7 +250,7 @@ kernel work. Zero risk.
 |---|--------|--------------|---------------|--------|------|-------------|
 | 1 | Profile decode encode-vs-GPU split on SE (read existing `decode_encode_ms`/`decode_cpu_ms`/`decode_dispatches`) | `crates/engine/src/model/decode.rs:213-215`, `ios/test-device.sh` | decides items 2–4; 0 direct | XS | none | SE bench run, report fields |
 | 2 | Async NVMe page loads (drop `waitUntilCompleted`, use event/completion handler) | `crates/metal/src/nvme_kv.rs:479-505`, `crates/engine/src/model/kv.rs:166,307` | long-context SE: removes per-page stalls | S | M | tok/s + TTFT at 8K–32K ctx on SE |
-| 3 | TensorOps native quantized weights (relayout-only first: same codes/scales, no dequant scratch) | `shaders/mpp.metal`, `crates/metal/src/projection/kernels.rs:62-86`, `crates/engine/src/artifact/`, `crates/engine/src/convert/` | prefill +10–30% est. (unmeasured); iOS 27+ only, A15 HW accel unproven | L | M-H | `nano-ai bench` prefill, M2 + SE(iOS 27) |
+| 3 | TensorOps native quantized weights (relayout-only first: same codes/scales, no dequant scratch) | `shaders/mpp.metal`, `crates/metal/src/projection/kernels.rs:62-86`, `crates/engine/src/artifact/`, `crates/engine/src/convert/` | prefill +10–30% est. (unmeasured); iOS 27+ only, A15 HW accel unproven | L | M-H | `yowie bench` prefill, M2 + SE(iOS 27) |
 | 4 | ANE projection offload at 512-row prefill boundary (extend ffn window to QKV/O) | `crates/engine/src/ane_ffn/`, `crates/engine/src/model/forward.rs:637` | prefill-only, small-medium; auto-gated by speed check | M | M (private API) | ANE status JSON `ffn_layer_ms`, bench prefill |
 | 5 | Chunked command-buffer commit tuning (extend llama.cpp-style splitting to MTP rounds) | `crates/metal/src/batch.rs:365-372`, `crates/engine/src/model/decode.rs:723-756` | unknown until #1 says encode-bound; llama.cpp saw +17% on M5 Ultra | S-M | L | decode tok/s before/after |
 | 6 | GDN fp16 state (halve state traffic) | `shaders/ops.metal:316-345` | prefill GDN-bound share only | M | H (parity) | GSM8K/MATH parity + prefill tok/s |

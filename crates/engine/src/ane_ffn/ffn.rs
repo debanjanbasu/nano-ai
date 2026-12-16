@@ -2,12 +2,12 @@
 
 use std::sync::{Arc, mpsc};
 
-use nano_metal::ane::{self, AneKernels, Binding, Handoff, Program, Surface, SurfaceLayout};
-use nano_metal::batch::CommandBatch;
-use nano_metal::buffer::MetalBuffer;
-use nano_metal::context::MetalContext;
-use nano_metal::projection::AnyMatrix;
-use nano_metal::shaders::ShaderLibrary;
+use yowie_metal::ane::{self, AneKernels, Binding, Handoff, Program, Surface, SurfaceLayout};
+use yowie_metal::batch::CommandBatch;
+use yowie_metal::buffer::MetalBuffer;
+use yowie_metal::context::MetalContext;
+use yowie_metal::projection::AnyMatrix;
+use yowie_metal::shaders::ShaderLibrary;
 
 use super::{JOB_BOUND, MilFunction, finish_and_check, fp16, spawn_compile};
 use crate::artifact::{MappedArtifact, MatrixHandle};
@@ -21,7 +21,7 @@ const ANE_FUNCTION_ROWS: [u32; 2] = [256, 512];
 /// ~290 tok/s).
 pub const ANE_MIN_ROWS: usize = 256;
 pub const ANE_MAX_ROWS: usize = 512;
-const CACHE_TAG: &str = "nano-ai-yowie-2b-ffn";
+const CACHE_TAG: &str = "yowie-2b-ffn";
 const X_LAYOUT: SurfaceLayout = SurfaceLayout::new(WIDTH as u32, ANE_MAX_ROWS as u32, true);
 const Y_LAYOUT: SurfaceLayout = SurfaceLayout::new(WIDTH as u32, ANE_MAX_ROWS as u32, true);
 const GATE_LAYOUT: SurfaceLayout = SurfaceLayout::new(FFN as u32, WIDTH as u32, true);
@@ -337,7 +337,7 @@ impl AneState {
         if let Some(reason) = ane::unavailable() {
             return Self::Off(reason);
         }
-        match spawn_compile("nano-ane-compile", ffn_program_text(), CACHE_TAG) {
+        match spawn_compile("yowie-ane-compile", ffn_program_text(), CACHE_TAG) {
             Ok(receiver) => Self::Pending(receiver),
             Err(e) => Self::Off(format!("compile thread: {e}")),
         }

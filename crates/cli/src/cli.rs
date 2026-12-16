@@ -6,8 +6,8 @@ use std::io::Write as _;
 use std::path::PathBuf;
 
 use console::{Style, Term};
-use nano_engine::model::{NanoEngine, WIDTH};
-use nano_engine::sampler::SamplingParams;
+use yowie_engine::model::{YowieEngine, WIDTH};
+use yowie_engine::sampler::SamplingParams;
 use syntect::easy::HighlightLines;
 use syntect::highlighting::ThemeSet;
 use syntect::parsing::SyntaxSet;
@@ -18,7 +18,7 @@ use super::DEFAULT_MODEL_PATH;
 
 /// Print the CLI usage banner.
 pub fn usage() {
-    eprintln!("Usage: nano-ai <command> [options]");
+    eprintln!("Usage: yowie <command> [options]");
     eprintln!();
     eprintln!("Commands:");
     eprintln!("  chat [--model PATH] [--image PATH] [--json] <prompt>");
@@ -36,10 +36,10 @@ pub(crate) fn flag_value<'a>(
     args: &'a [String],
     idx: &mut usize,
     flag: &str,
-) -> nano_engine::Result<&'a str> {
+) -> yowie_engine::Result<&'a str> {
     args.get(*idx + 1).map_or_else(
         || {
-            Err(nano_engine::Error::InvalidArgument(format!(
+            Err(yowie_engine::Error::InvalidArgument(format!(
                 "{flag} requires a value"
             )))
         },
@@ -55,10 +55,10 @@ pub(crate) fn flag_value_parse<T: std::str::FromStr>(
     args: &[String],
     idx: &mut usize,
     flag: &str,
-) -> nano_engine::Result<T> {
+) -> yowie_engine::Result<T> {
     let v = flag_value(args, idx, flag)?;
     v.parse()
-        .map_err(|_| nano_engine::Error::InvalidArgument(format!("invalid {flag} value {v:?}")))
+        .map_err(|_| yowie_engine::Error::InvalidArgument(format!("invalid {flag} value {v:?}")))
 }
 
 fn configure_skin() -> MadSkin {
@@ -291,7 +291,7 @@ impl TerminalStreamer {
 }
 
 /// Run a single-turn text or multimodal chat prompt against `Yowie-2B`.
-pub async fn run_chat(args: &[String]) -> nano_engine::Result<()> {
+pub async fn run_chat(args: &[String]) -> yowie_engine::Result<()> {
     let mut model_path = PathBuf::from(DEFAULT_MODEL_PATH);
     let mut image_path: Option<PathBuf> = None;
     let mut json_out = false;
@@ -307,7 +307,7 @@ pub async fn run_chat(args: &[String]) -> nano_engine::Result<()> {
                 i += 1;
             }
             other if other.starts_with("--") => {
-                return Err(nano_engine::Error::InvalidArgument(format!(
+                return Err(yowie_engine::Error::InvalidArgument(format!(
                     "unknown option {other:?}"
                 )));
             }
@@ -320,7 +320,7 @@ pub async fn run_chat(args: &[String]) -> nano_engine::Result<()> {
 
     let prompt = prompt_parts.join(" ");
     if prompt.is_empty() {
-        return Err(nano_engine::Error::InvalidArgument(
+        return Err(yowie_engine::Error::InvalidArgument(
             "prompt cannot be empty".into(),
         ));
     }
@@ -330,8 +330,8 @@ pub async fn run_chat(args: &[String]) -> nano_engine::Result<()> {
     };
 
     let (dev, active_depth, vision_loaded, report) =
-        tokio::task::spawn_blocking(move || -> nano_engine::Result<_> {
-            let mut engine = NanoEngine::open(&model_path)?;
+        tokio::task::spawn_blocking(move || -> yowie_engine::Result<_> {
+            let mut engine = YowieEngine::open(&model_path)?;
             let params = SamplingParams::default();
             let is_tty = Term::stdout().is_term();
             let use_rich = !json_out && is_tty;
@@ -354,7 +354,7 @@ pub async fn run_chat(args: &[String]) -> nano_engine::Result<()> {
             let report = if let Some(bytes) = img_bytes.as_deref() {
                 engine.generate_multimodal_streaming(bytes, &prompt, params, on_piece)?
             } else {
-                let formatted = NanoEngine::format_chat_prompt(&prompt);
+                let formatted = YowieEngine::format_chat_prompt(&prompt);
                 let ids = engine.encode_text(&formatted)?;
                 engine.generate_ids_streaming(&ids, params, on_piece)?
             };
@@ -386,7 +386,7 @@ pub async fn run_chat(args: &[String]) -> nano_engine::Result<()> {
             ))
         })
         .await
-        .map_err(|e| nano_engine::Error::InvalidArgument(format!("yowie join: {e}")))??;
+        .map_err(|e| yowie_engine::Error::InvalidArgument(format!("yowie join: {e}")))??;
 
     if json_out {
         println!(
@@ -418,7 +418,7 @@ pub async fn run_chat(args: &[String]) -> nano_engine::Result<()> {
 }
 
 /// Evaluate a `TypeSafe` System One JSON request from the CLI (text or multimodal).
-pub async fn run_system_one(args: &[String]) -> nano_engine::Result<()> {
+pub async fn run_system_one(args: &[String]) -> yowie_engine::Result<()> {
     let mut model_path = PathBuf::from(DEFAULT_MODEL_PATH);
     let mut image_path: Option<PathBuf> = None;
     let mut payload_arg: Option<String> = None;
@@ -429,13 +429,13 @@ pub async fn run_system_one(args: &[String]) -> nano_engine::Result<()> {
             "--model" => model_path = PathBuf::from(flag_value(args, &mut idx, "--model")?),
             "--image" => image_path = Some(PathBuf::from(flag_value(args, &mut idx, "--image")?)),
             other if other.starts_with("--") => {
-                return Err(nano_engine::Error::InvalidArgument(format!(
+                return Err(yowie_engine::Error::InvalidArgument(format!(
                     "unknown option {other:?}"
                 )));
             }
             other => {
                 if payload_arg.is_some() {
-                    return Err(nano_engine::Error::InvalidArgument(format!(
+                    return Err(yowie_engine::Error::InvalidArgument(format!(
                         "unexpected extra argument {other:?}"
                     )));
                 }
@@ -448,27 +448,27 @@ pub async fn run_system_one(args: &[String]) -> nano_engine::Result<()> {
         Some(arg) if let Some(path) = arg.strip_prefix('@') => std::fs::read_to_string(path)?,
         Some(arg) => arg.to_owned(),
         None => {
-            return Err(nano_engine::Error::InvalidArgument(
-                "usage: nano-ai systemone [--model PATH] [--image PATH] <json|@file>".into(),
+            return Err(yowie_engine::Error::InvalidArgument(
+                "usage: yowie systemone [--model PATH] [--image PATH] <json|@file>".into(),
             ));
         }
     };
-    let mut req: nano_engine::system_one::SystemOneRequest = serde_json::from_str(&raw)?;
+    let mut req: yowie_engine::system_one::SystemOneRequest = serde_json::from_str(&raw)?;
     if let Some(img) = image_path {
         req.images.push(std::fs::read(img)?);
     }
-    let resp = tokio::task::spawn_blocking(move || -> nano_engine::Result<_> {
-        let mut engine = NanoEngine::open(&model_path)?;
+    let resp = tokio::task::spawn_blocking(move || -> yowie_engine::Result<_> {
+        let mut engine = YowieEngine::open(&model_path)?;
         engine.system_one(&req)
     })
     .await
-    .map_err(|e| nano_engine::Error::InvalidArgument(format!("yowie systemone join: {e}")))??;
+    .map_err(|e| yowie_engine::Error::InvalidArgument(format!("yowie systemone join: {e}")))??;
     println!("{}", serde_json::to_string_pretty(&resp)?);
     Ok(())
 }
 
 /// Compute an L2-normalized 2048d multimodal embedding from the CLI.
-pub async fn run_embed(args: &[String]) -> nano_engine::Result<()> {
+pub async fn run_embed(args: &[String]) -> yowie_engine::Result<()> {
     let mut model_path = PathBuf::from(DEFAULT_MODEL_PATH);
     let mut image_path: Option<PathBuf> = None;
     let mut text_parts: Vec<String> = Vec::new();
@@ -479,7 +479,7 @@ pub async fn run_embed(args: &[String]) -> nano_engine::Result<()> {
             "--model" => model_path = PathBuf::from(flag_value(args, &mut idx, "--model")?),
             "--image" => image_path = Some(PathBuf::from(flag_value(args, &mut idx, "--image")?)),
             other if other.starts_with("--") => {
-                return Err(nano_engine::Error::InvalidArgument(format!(
+                return Err(yowie_engine::Error::InvalidArgument(format!(
                     "unknown option {other:?}"
                 )));
             }
@@ -494,12 +494,12 @@ pub async fn run_embed(args: &[String]) -> nano_engine::Result<()> {
         Some(p) => vec![tokio::fs::read(p).await?],
         None => Vec::new(),
     };
-    let vec = tokio::task::spawn_blocking(move || -> nano_engine::Result<Vec<f32>> {
-        let mut engine = NanoEngine::open(&model_path)?;
+    let vec = tokio::task::spawn_blocking(move || -> yowie_engine::Result<Vec<f32>> {
+        let mut engine = YowieEngine::open(&model_path)?;
         engine.embed(&text, &images, WIDTH)
     })
     .await
-    .map_err(|e| nano_engine::Error::InvalidArgument(format!("yowie embed join: {e}")))??;
+    .map_err(|e| yowie_engine::Error::InvalidArgument(format!("yowie embed join: {e}")))??;
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({

@@ -5,9 +5,9 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 
 use memmap2::{Mmap, MmapMut};
-use nano_metal::buffer::MetalBuffer;
-use nano_metal::context::MetalContext;
-use nano_metal::projection::{
+use yowie_metal::buffer::MetalBuffer;
+use yowie_metal::context::MetalContext;
+use yowie_metal::projection::{
     AnyMatrix, Bf16Matrix, Int3Matrix, Int4Matrix, Int8Matrix, Ptq1Matrix,
 };
 

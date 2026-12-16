@@ -233,7 +233,7 @@ template<uint T>
         #pragma clang loop unroll(full)
         for (uint t = 0; t < T; ++t) {
             if (lane == r * T + t && t < tokens && first_row + r < rows) {
-                output[ulong(t) * rows + first_row + r] = nano_silu(acc[r * T + t]) * acc[(2 + r) * T + t];
+                output[ulong(t) * rows + first_row + r] = yowie_silu(acc[r * T + t]) * acc[(2 + r) * T + t];
             }
         }
     }
@@ -613,7 +613,7 @@ template<uint S>
             up_val += shared[(split + s) * 64 + lane * 2 + r];
         }
         const uint row = first_row + fn + r;
-        if (row < rows) output[ulong(fm) * rows + row] = nano_silu(gate_val) * up_val;
+        if (row < rows) output[ulong(fm) * rows + row] = yowie_silu(gate_val) * up_val;
     }
 }
 

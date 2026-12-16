@@ -1,9 +1,9 @@
 use super::{
     AnyMatrix, BufferCopyRequest, CommandBatch, EPSILON, FFN, MTP_VOCAB_SLICE, MetalBuffer,
-    NanoEngine, ROPE_THETA, Rope, Sampler, WIDTH, slice_any_matrix,
+    YowieEngine, ROPE_THETA, Rope, Sampler, WIDTH, slice_any_matrix,
 };
 
-impl NanoEngine {
+impl YowieEngine {
     /// Async twin of `embed_tokens_into_hidden`: await GPU completion instead of
     /// blocking the worker thread (the caller CPU-splices the result right after).
     pub(super) async fn embed_tokens_into_hidden_async(

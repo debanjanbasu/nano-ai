@@ -3,12 +3,12 @@
 use std::path::Path;
 use std::time::Instant;
 
-use nano_metal::batch::CommandBatch;
-use nano_metal::buffer::MetalBuffer;
-use nano_metal::context::MetalContext;
-use nano_metal::projection::{AnyMatrix, ProjectionKernels};
-use nano_metal::shaders::ShaderLibrary;
-use nano_metal::vision::{Epilogue, Linear, VisionKernels};
+use yowie_metal::batch::CommandBatch;
+use yowie_metal::buffer::MetalBuffer;
+use yowie_metal::context::MetalContext;
+use yowie_metal::projection::{AnyMatrix, ProjectionKernels};
+use yowie_metal::shaders::ShaderLibrary;
+use yowie_metal::vision::{Epilogue, Linear, VisionKernels};
 
 use super::mgvb::run_mgvb;
 use super::{EncodedImage, MERGER_IN, PATCH_DIM, PreparedImage, VIT_DEPTH, VIT_FFN, VIT_WIDTH};

@@ -1,4 +1,4 @@
-//! `nano-ai` entry point for **`Yowie-2B`** (Apache-2.0, `PRGRN\0\0\x02` single-file artifact).
+//! `yowie` entry point for **`Yowie-2B`** (Apache-2.0, `PRGRN\0\0\x02` single-file artifact).
 
 pub mod cli;
 pub mod server;
@@ -26,16 +26,16 @@ enum BenchPrompt {
 /// Generate until `target` streamed pieces arrive (or EOS), then drop the piece
 /// receiver: the async worker maps a closed receiver to its `should_stop`
 /// predicate, so generation ends there and returns its report. The sync
-/// `NanoEngine` streaming API carries no stop predicate, which is why the
+/// `YowieEngine` streaming API carries no stop predicate, which is why the
 /// bench runs on `AsyncEngineHandle`. Returns the report (whose token/s and
 /// generated-token counts cover the pieces actually generated) plus the
 /// number of pieces actually received before stopping.
 async fn bench_generate(
-    handle: &nano_engine::model::AsyncEngineHandle,
+    handle: &yowie_engine::model::AsyncEngineHandle,
     prompt: BenchPrompt,
     target: usize,
-) -> nano_engine::Result<(nano_engine::model::GenerationReport, usize)> {
-    use nano_engine::sampler::SamplingParams;
+) -> yowie_engine::Result<(yowie_engine::model::GenerationReport, usize)> {
+    use yowie_engine::sampler::SamplingParams;
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let worker = handle.clone();
@@ -62,14 +62,14 @@ async fn bench_generate(
     }
     drop(rx);
     let report = gen_task.await.map_err(|e| {
-        nano_engine::Error::InvalidArgument(format!("bench worker join failed: {e}"))
+        yowie_engine::Error::InvalidArgument(format!("bench worker join failed: {e}"))
     })??;
     Ok((report, pieces))
 }
 
-async fn run_bench(args: &[String]) -> nano_engine::Result<()> {
-    use nano_engine::artifact::write_synthetic_lm_artifact;
-    use nano_engine::model::{AsyncEngineHandle, NanoEngine};
+async fn run_bench(args: &[String]) -> yowie_engine::Result<()> {
+    use yowie_engine::artifact::write_synthetic_lm_artifact;
+    use yowie_engine::model::{AsyncEngineHandle, YowieEngine};
 
     let mut model_path = PathBuf::from(DEFAULT_MODEL_PATH);
     let mut model_explicit = false;
@@ -81,14 +81,14 @@ async fn run_bench(args: &[String]) -> nano_engine::Result<()> {
                 model_path = PathBuf::from(cli::flag_value(args, &mut i, "--model")?);
             }
             other => {
-                return Err(nano_engine::Error::InvalidArgument(format!(
+                return Err(yowie_engine::Error::InvalidArgument(format!(
                     "unknown bench option {other:?}"
                 )));
             }
         }
     }
     if model_explicit && !model_path.exists() {
-        return Err(nano_engine::Error::InvalidArgument(format!(
+        return Err(yowie_engine::Error::InvalidArgument(format!(
             "model path does not exist: {}",
             model_path.display()
         )));
@@ -97,14 +97,14 @@ async fn run_bench(args: &[String]) -> nano_engine::Result<()> {
     let tmp_dir = if model_path.exists() {
         None
     } else {
-        let dir = std::env::temp_dir().join(format!("nano_ai_bench_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("yowie_bench_{}", std::process::id()));
         tokio::fs::create_dir_all(&dir).await?;
         let synth_path = dir.join("yowie-synth.bin");
         let sp = synth_path.clone();
         tokio::task::spawn_blocking(move || write_synthetic_lm_artifact(&sp, false))
             .await
             .map_err(|e| {
-                nano_engine::Error::InvalidArgument(format!("bench init failed: {e}"))
+                yowie_engine::Error::InvalidArgument(format!("bench init failed: {e}"))
             })??;
         model_path = synth_path;
         Some(dir)
@@ -129,13 +129,13 @@ async fn run_bench(args: &[String]) -> nano_engine::Result<()> {
     } else {
         let _ = bench_generate(
             &handle,
-            BenchPrompt::Text(NanoEngine::format_chat_prompt("Hi")),
+            BenchPrompt::Text(YowieEngine::format_chat_prompt("Hi")),
             BENCH_WARMUP_PIECES,
         )
         .await?;
         let (r1, p1) = bench_generate(
             &handle,
-            BenchPrompt::Text(NanoEngine::format_chat_prompt(
+            BenchPrompt::Text(YowieEngine::format_chat_prompt(
                 "Explain how a binary search tree works in three concise bullet points.",
             )),
             BENCH_TARGET_PIECES,
@@ -143,7 +143,7 @@ async fn run_bench(args: &[String]) -> nano_engine::Result<()> {
         .await?;
         let (r2, p2) = bench_generate(
             &handle,
-            BenchPrompt::Text(NanoEngine::format_chat_prompt(
+            BenchPrompt::Text(YowieEngine::format_chat_prompt(
                 "Write a Rust function `fn binary_search<T: Ord>(s: &[T], target: &T) -> Option<usize>`.",
             )),
             BENCH_TARGET_PIECES,
@@ -188,8 +188,8 @@ async fn run_bench(args: &[String]) -> nano_engine::Result<()> {
     Ok(())
 }
 
-async fn run_convert(args: &[String]) -> nano_engine::Result<()> {
-    use nano_engine::convert::{ConvertOptions, convert_yowie_2b};
+async fn run_convert(args: &[String]) -> yowie_engine::Result<()> {
+    use yowie_engine::convert::{ConvertOptions, convert_yowie_2b};
 
     let mut src_dir: Option<PathBuf> = None;
     let mut out_path = PathBuf::from(DEFAULT_MODEL_PATH);
@@ -212,7 +212,7 @@ async fn run_convert(args: &[String]) -> nano_engine::Result<()> {
                 s1_lora_dir = Some(PathBuf::from(cli::flag_value(args, &mut i, "--s1-lora")?));
             }
             other => {
-                return Err(nano_engine::Error::InvalidArgument(format!(
+                return Err(yowie_engine::Error::InvalidArgument(format!(
                     "unknown convert option {other:?}"
                 )));
             }
@@ -220,8 +220,8 @@ async fn run_convert(args: &[String]) -> nano_engine::Result<()> {
     }
 
     let src = src_dir.ok_or_else(|| {
-        nano_engine::Error::InvalidArgument(
-            "usage: nano-ai convert --src <hf-dir> [--out PATH] [--prequant FILE] [--lt2 FILE] [--aux FILE] [--s1-lora DIR]"
+        yowie_engine::Error::InvalidArgument(
+            "usage: yowie convert --src <hf-dir> [--out PATH] [--prequant FILE] [--lt2 FILE] [--aux FILE] [--s1-lora DIR]"
                 .into(),
         )
     })?;
@@ -235,7 +235,7 @@ async fn run_convert(args: &[String]) -> nano_engine::Result<()> {
     };
     let summary = tokio::task::spawn_blocking(move || convert_yowie_2b(&opts))
         .await
-        .map_err(|e| nano_engine::Error::InvalidArgument(format!("convert join: {e}")))??;
+        .map_err(|e| yowie_engine::Error::InvalidArgument(format!("convert join: {e}")))??;
     println!("{}", serde_json::to_string_pretty(&summary)?);
     Ok(())
 }

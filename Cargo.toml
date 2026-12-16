@@ -10,7 +10,7 @@ members = [
 [workspace.package]
 edition = "2024"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/debanjanbasu/nano-ai"
+repository = "https://github.com/debanjanbasu/yowie"
 publish = false
 
 [workspace.lints.rust]

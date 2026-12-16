@@ -5,8 +5,8 @@ use super::http::{HttpRequest, engine_error_body, write_json_response};
 use super::stream::{
     Drain, StopScanner, build_chat_json, format_sse_chunk, hit_length_cap, trim_stops,
 };
-use nano_engine::model::AsyncEngineHandle;
-use nano_engine::system_one::SystemOneRequest;
+use yowie_engine::model::AsyncEngineHandle;
+use yowie_engine::system_one::SystemOneRequest;
 
 /// Handle one request; returns whether the connection may stay open
 /// afterwards (streaming chat responses always close it).

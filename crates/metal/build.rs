@@ -46,7 +46,7 @@ fn main() {
 
     println!("cargo:rerun-if-changed=../../shaders/");
     println!("cargo:rerun-if-env-changed=DEVELOPER_DIR");
-    println!("cargo:rerun-if-env-changed=NANO_METAL_STD");
+    println!("cargo:rerun-if-env-changed=YOWIE_METAL_STD");
     println!("cargo:rerun-if-env-changed=SDKROOT");
     println!("cargo:rerun-if-env-changed=IPHONEOS_DEPLOYMENT_TARGET");
     println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
@@ -72,7 +72,7 @@ fn main() {
                 shader_path.display()
             );
             let air_path = out_dir.join(shader.replace(".metal", ".air"));
-            let metal_std = env::var("NANO_METAL_STD").unwrap_or_else(|_| "metal4.1".to_owned());
+            let metal_std = env::var("YOWIE_METAL_STD").unwrap_or_else(|_| "metal4.1".to_owned());
             let mut command = xcrun();
             command.args([
                 "metal",

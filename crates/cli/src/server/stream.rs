@@ -1,4 +1,4 @@
-use nano_engine::model::{GenerationReport, MAX_CONTEXT_TOKENS};
+use yowie_engine::model::{GenerationReport, MAX_CONTEXT_TOKENS};
 
 pub(super) fn find_stop(text: &str, stops: &[String]) -> Option<usize> {
     stops.iter().filter_map(|s| text.find(s.as_str())).min()

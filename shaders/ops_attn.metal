@@ -117,7 +117,7 @@ kernel void mc_attn_prep(
     device const float *qg_row = qg + token * 4096;
     device const float *key_row = key + token * 512;
     const float q = qg_row[head * 512 + tid];
-    const float q_sum = nano_group_sum<256>(q * q, tid, partial);
+    const float q_sum = yowie_group_sum<256>(q * q, tid, partial);
     float roped = mc_text_rope(qg_row + head * 512, q_weights,
         rsqrt(q_sum / 256.0f + epsilon), tid, rope, base, yarn_factor);
     if (rotate) roped = hadamard256(roped, tid, scratch);
@@ -126,7 +126,7 @@ kernel void mc_attn_prep(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (head < 2) {
         const float k = key_row[head * 256 + tid];
-        const float k_sum = nano_group_sum<256>(k * k, tid, partial);
+        const float k_sum = yowie_group_sum<256>(k * k, tid, partial);
         float rotated = mc_text_rope(key_row + head * 256, k_weights,
             rsqrt(k_sum / 256.0f + epsilon), tid, rope, base, yarn_factor);
         if (rotate) {
@@ -486,8 +486,8 @@ kernel void mc_attn_reduce(
     const uint index = head * 256 + tid;
     if (rotated) {
         const float value = hadamard256(numerator / denominator, tid, scratch);
-        output[index] = value * (gated ? nano_sigmoid(gate[index]) : 1.0f);
+        output[index] = value * (gated ? yowie_sigmoid(gate[index]) : 1.0f);
     } else {
-        output[index] = (numerator / denominator) * (gated ? nano_sigmoid(gate[index]) : 1.0f);
+        output[index] = (numerator / denominator) * (gated ? yowie_sigmoid(gate[index]) : 1.0f);
     }
 }

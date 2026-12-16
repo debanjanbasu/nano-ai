@@ -1,5 +1,5 @@
 [package]
-name = "nano-ios"
+name = "yowie-ios"
 version = "0.1.0"
 description = "C entry points that run Yowie-2B inside an iOS app"
 edition.workspace = true
@@ -14,6 +14,6 @@ crate-type = ["staticlib"]
 workspace = true
 
 [dependencies]
-nano-engine = { path = "../engine" }
-nano-metal = { path = "../metal" }
+yowie-engine = { path = "../engine" }
+yowie-metal = { path = "../metal" }
 serde_json.workspace = true

@@ -1,4 +1,4 @@
-# nano-ai (`Yowie-2B`)
+# yowie (`Yowie-2B`)
 
 Native Rust and Metal 4 inference engine for **`Yowie-2B`** — an Apache-2.0 single-file multimodal model (24-layer hybrid language backbone + native 1-layer MTP speculative drafter + lazy 24-layer Vision Tower + single-pass System One + multimodal embeddings + embedded 248K tokenizer) running natively on Apple Silicon Macs and iPhones/iPads.
 
@@ -26,7 +26,7 @@ Targets macOS / iOS 27.3+ (Xcode 27.3+ SDKs), Metal 4 (`MSL 4.1`), Swift 6, and 
 
 ### Hardware Throughput & Footprint (`models/yowie-2b/yowie-2b.bin`, `1,108.43 MiB`)
 
-Measured 2026-12-16 on an idle Apple M2 16 GB (`./target/release/nano-ai bench`; repeat decode runs vary ~±15%):
+Measured 2026-12-16 on an idle Apple M2 16 GB (`./target/release/yowie bench`; repeat decode runs vary ~±15%):
 
 | Device | Prefill | Decode (Native MTP) | Memory (Steady / Peak) | Vision RAM (Text) | ANE |
 | --- | --- | --- | --- | --- | --- |
@@ -58,7 +58,7 @@ crates/
   engine/    PRGRN single-file converter & parallel Zstd-22 reader, INT4/INT3 quantizer, 24L hybrid + MTP engine,
              lazy Vision + MGVB encoder, single-pass System One, embeddings, adaptive N-gram drafter, MCTOK tokenizer
   cli/       Async Tokio CLI (`chat`, `systemone`, `embed`, `convert`, `bench`) & OpenAI HTTP server (`serve`)
-  ios/       Static library (`aarch64-apple-ios`) bridging `NanoEngine` into Swift 6
+  ios/       Static library (`aarch64-apple-ios`) bridging `YowieEngine` into Swift 6
 shaders/     Metal 4 shaders (`ops.metal`, `projection.metal`, `sampling.metal`, `vision.metal`, `mpp.metal`, `ane.metal`, `lora.metal`)
 scripts/     Benchmark suite (`bench.py` + `eval_mac.sh`), offline AWQ+GPTQ quantizer (`quantize.py`), Rust stdlib extractor (`extract_rust_nightly.py`)
 ios/         SwiftPM app (`Package.swift`, `xtool.yml`) & headless benchmark app (`./ios/test-device.sh` via xtool)
@@ -73,29 +73,29 @@ cargo test --workspace --offline
 cargo clippy --workspace --all-targets --offline -- -D warnings
 
 # Build release CLI/server
-cargo build --release -p nano-ai --offline
+cargo build --release -p yowie --offline
 
 # Pack unified single-file Zstd-22 artifact (with optional AWQ+GPTQ safetensors & System One LoRA)
-./target/release/nano-ai convert \
+./target/release/yowie convert \
   --src /path/to/checkpoint \
   --prequant /path/to/awq_gptq.safetensors \
   --out models/yowie-2b/yowie-2b.bin
 
 # Chat (text or image; maximum thinking & 1M context enabled automatically; vision auto-evicts after image turn)
-./target/release/nano-ai chat "Write a Rust binary search."
-./target/release/nano-ai chat --image invoice.png "Extract the gross total."
+./target/release/yowie chat "Write a Rust binary search."
+./target/release/yowie chat --image invoice.png "Extract the gross total."
 
 # System One structured classification / scoring (text or multimodal, single-pass 0 output tokens)
-./target/release/nano-ai systemone --image invoice.png @request.json
+./target/release/yowie systemone --image invoice.png @request.json
 
 # Multimodal embeddings (L2-normalized)
-./target/release/nano-ai embed "Async Rust Metal 4 runtime"
+./target/release/yowie embed "Async Rust Metal 4 runtime"
 
 # Local OpenAI-compatible HTTP server (GET /v1/models, /v1/chat/completions, /v1/systemone, /v1/embeddings, /health)
-./target/release/nano-ai serve --port 8080
+./target/release/yowie serve --port 8080
 
 # Built-in hardware benchmark
-./target/release/nano-ai bench
+./target/release/yowie bench
 
 # Full quality benchmark suite
 uv run --with datasets python3 scripts/bench.py --model models/yowie-2b/yowie-2b.bin

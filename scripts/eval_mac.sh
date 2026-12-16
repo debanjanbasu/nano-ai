@@ -1,12 +1,12 @@
 #!/bin/sh
 # Local Mac eval self-checks (no datasets needed):
-#  1. hardware bench: ./target/release/nano-ai bench (prefill/decode tok/s, MTP acceptance)
+#  1. hardware bench: ./target/release/yowie bench (prefill/decode tok/s, MTP acceptance)
 #  2. greedy determinism: same prompt twice at temperature 0 must return identical text
 #     (guards against the server default temperature 0.6 leaking back into eval scripts;
 #      scripts/bench.py sends temperature 0 for exactly this reason).
 set -eu
 cd "$(dirname "$0")/.."
-BIN=${BIN:-./target/release/nano-ai}
+BIN=${BIN:-./target/release/yowie}
 PORT=${PORT:-18099}
 
 "$BIN" bench

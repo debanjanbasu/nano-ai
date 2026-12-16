@@ -16,21 +16,21 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, Thread};
 use std::time::Instant;
 
-use nano_metal::batch::{BufferCopyRequest, CommandBatch};
-use nano_metal::buffer::MetalBuffer;
-use nano_metal::context::MetalContext;
-use nano_metal::lora::{LORA_MAX_RANK, LoraKernels};
-use nano_metal::nvme_kv::{
+use yowie_metal::batch::{BufferCopyRequest, CommandBatch};
+use yowie_metal::buffer::MetalBuffer;
+use yowie_metal::context::MetalContext;
+use yowie_metal::lora::{LORA_MAX_RANK, LoraKernels};
+use yowie_metal::nvme_kv::{
     PageCentroid, QSA_DEFAULT_TOP_K_PAGES, QSA_PAGE_TOKENS, QSA_SUBBLOCK_TOKENS,
     QSA_SUBBLOCKS_PER_PAGE, QsaNvmeKvStore,
 };
-use nano_metal::ops::{
+use yowie_metal::ops::{
     AttentionWorkspace, CONV_CHANNELS, GDN_DIM, GDN_HEADS, GDN_OUT_WIDTH, HEAD_DIM, KV_HEADS,
-    KvFormat, MAX_CONTEXT_TOKENS_1M, MODEL_FFN, MODEL_WIDTH, NATIVE_CONTEXT_TOKENS, NanoOps, Rope,
+    KvFormat, MAX_CONTEXT_TOKENS_1M, MODEL_FFN, MODEL_WIDTH, NATIVE_CONTEXT_TOKENS, YowieOps, Rope,
 };
-use nano_metal::projection::{AnyMatrix, ProjectionKernels, SignedHadamard512};
-use nano_metal::sampling::{GreedyRowResult, SamplingKernels};
-use nano_metal::shaders::ShaderLibrary;
+use yowie_metal::projection::{AnyMatrix, ProjectionKernels, SignedHadamard512};
+use yowie_metal::sampling::{GreedyRowResult, SamplingKernels};
+use yowie_metal::shaders::ShaderLibrary;
 use serde::Serialize;
 
 use crate::Error;
@@ -178,7 +178,7 @@ pub struct GenerationReport {
     pub decode_dispatches: u64,
 }
 
-/// Top token at one position of a teacher-forced prompt (`NanoEngine::score_tokens`).
+/// Top token at one position of a teacher-forced prompt (`YowieEngine::score_tokens`).
 #[derive(Clone, Copy, Debug)]
 pub struct TokenScore {
     pub top: u32,
@@ -198,7 +198,7 @@ pub struct MemoryProfile {
     /// Full-attention KV precision: 8 bits when a full hot-window cache fits, else 4.
     pub kv_bits: u8,
     /// Context length at or below which the engine runs the full-attention KV cache in Q8;
-    /// above it the engine switches to Q4 (`apply_kv_format_for_position` in `NanoEngine`).
+    /// above it the engine switches to Q4 (`apply_kv_format_for_position` in `YowieEngine`).
     pub kv_q8_max_tokens: usize,
     /// Maximum tokens held hot in unified RAM before spilling older 64-token pages to `NVMe`.
     pub hot_kv_capacity: usize,
@@ -247,10 +247,10 @@ impl MemoryProfile {
     /// Profile for this device: its memory budget, and whether the ANE is reachable.
     #[must_use]
     pub fn detect() -> Self {
-        let mut profile = Self::for_budget(nano_metal::memory::budget());
+        let mut profile = Self::for_budget(yowie_metal::memory::budget());
         // 768 MiB of jetsam headroom still leaves room for the 512-row prefill scratch on a
         // 4 GB phone (measured peak ~1.4 GiB total), so ANE+MPP prefill stays enabled there.
-        if profile.budget_bytes >= 768 << 20 && nano_metal::ane::unavailable().is_none() {
+        if profile.budget_bytes >= 768 << 20 && yowie_metal::ane::unavailable().is_none() {
             profile.prefill_rows = ANE_MAX_ROWS;
         }
         profile
@@ -278,12 +278,12 @@ pub(crate) fn prompt_cache_key(payload_sha256: &str) -> Option<&str> {
 }
 
 #[allow(clippy::struct_excessive_bools)]
-pub struct NanoEngine {
+pub struct YowieEngine {
     model_path: PathBuf,
     ctx: MetalContext,
     shaders: ShaderLibrary,
     proj: ProjectionKernels,
-    ops: NanoOps,
+    ops: YowieOps,
     sampling: SamplingKernels,
     lora_kernels: LoraKernels,
     artifact: MappedArtifact,

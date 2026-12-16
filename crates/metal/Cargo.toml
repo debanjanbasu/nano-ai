@@ -1,5 +1,5 @@
 [package]
-name = "nano-metal"
+name = "yowie-metal"
 version = "0.1.0"
 description = "Metal 4, Private ANE MIL, and MTLIO NVMe kernels for Yowie-2B on Apple Silicon"
 edition.workspace = true

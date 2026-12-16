@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
-use nano_metal::projection::INT3_GROUP_BYTES;
+use yowie_metal::projection::INT3_GROUP_BYTES;
 
 use crate::Error;
 use crate::quant::{pack_int3_g64_codes, unpack_int3_g64_codes};

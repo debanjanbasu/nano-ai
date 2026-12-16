@@ -1,7 +1,7 @@
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("Metal error: {0}")]
-    Metal(#[from] nano_metal::Error),
+    Metal(#[from] yowie_metal::Error),
 
     #[error("Invalid model format: {0}")]
     InvalidFormat(String),

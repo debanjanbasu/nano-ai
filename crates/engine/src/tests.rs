@@ -3,17 +3,17 @@
 use std::collections::BTreeMap;
 
 use half::f16;
-use nano_metal::batch::CommandBatch;
-use nano_metal::buffer::MetalBuffer;
-use nano_metal::context::MetalContext;
-use nano_metal::lora::{LoraKernels, LoraMatrix};
-use nano_metal::nvme_kv::{
+use yowie_metal::batch::CommandBatch;
+use yowie_metal::buffer::MetalBuffer;
+use yowie_metal::context::MetalContext;
+use yowie_metal::lora::{LoraKernels, LoraMatrix};
+use yowie_metal::nvme_kv::{
     PageCentroid, QSA_PAGE_TOKENS, QSA_SUBBLOCK_TOKENS, QSA_SUBBLOCKS_PER_PAGE, QsaNvmeKvStore,
 };
-use nano_metal::ops::{KvFormat, NanoOps};
-use nano_metal::projection::INT3_GROUP_BYTES;
-use nano_metal::projection::{AnyMatrix, Int3Matrix, ProjectionKernels, SignedHadamard512};
-use nano_metal::shaders::ShaderLibrary;
+use yowie_metal::ops::{KvFormat, YowieOps};
+use yowie_metal::projection::INT3_GROUP_BYTES;
+use yowie_metal::projection::{AnyMatrix, Int3Matrix, ProjectionKernels, SignedHadamard512};
+use yowie_metal::shaders::ShaderLibrary;
 
 use crate::artifact::{
     MappedArtifact, PRGRN_MAGIC, RegionInput, TensorDescriptor, TensorDtype, byte_shuffle4_encode,
@@ -23,7 +23,7 @@ use crate::artifact::{
 };
 use crate::drafter::{detect_degenerate_cycle, lookup_ngram_draft_adaptive};
 use crate::lora::{DecisionHead, EmbeddingHead};
-use crate::model::{AsyncEngineHandle, MemoryProfile, NanoEngine, WIDTH};
+use crate::model::{AsyncEngineHandle, MemoryProfile, YowieEngine, WIDTH};
 use crate::quant::{
     deterministic_signs, fwht512_inverse_row, pack_int3_g64_codes, quantize_matrix_int3_g64,
     quantize_matrix_int4_g64, unpack_int3_g64_codes,
@@ -222,7 +222,7 @@ fn int3_g64_pack_dequant_gpu_decode_prefill_swiglu_and_embed_parity() {
     let g4g_buf = MetalBuffer::from_slice(dev, &g4g).unwrap();
     let c4u_buf = MetalBuffer::from_slice(dev, &c4u).unwrap();
     let g4u_buf = MetalBuffer::from_slice(dev, &g4u).unwrap();
-    let m4g = nano_metal::projection::Int4Matrix {
+    let m4g = yowie_metal::projection::Int4Matrix {
         codes: &c4g_buf,
         codes_offset: 0,
         groups: &g4g_buf,
@@ -230,7 +230,7 @@ fn int3_g64_pack_dequant_gpu_decode_prefill_swiglu_and_embed_parity() {
         rows: rows as u32,
         columns: cols as u32,
     };
-    let m4u = nano_metal::projection::Int4Matrix {
+    let m4u = yowie_metal::projection::Int4Matrix {
         codes: &c4u_buf,
         codes_offset: 0,
         groups: &g4u_buf,
@@ -247,13 +247,13 @@ fn int3_g64_pack_dequant_gpu_decode_prefill_swiglu_and_embed_parity() {
         .collect();
     let wa_buf = MetalBuffer::from_slice(dev, &w_a).unwrap();
     let wb_buf = MetalBuffer::from_slice(dev, &w_b).unwrap();
-    let ma = nano_metal::projection::Bf16Matrix {
+    let ma = yowie_metal::projection::Bf16Matrix {
         buffer: &wa_buf,
         offset: 0,
         rows: ab_rows as u32,
         columns: cols as u32,
     };
-    let mb = nano_metal::projection::Bf16Matrix {
+    let mb = yowie_metal::projection::Bf16Matrix {
         buffer: &wb_buf,
         offset: 0,
         rows: ab_rows as u32,
@@ -741,7 +741,7 @@ fn lt2_bridge_and_halt_gate_gpu_matches_cpu() {
     }
     let ctx = MetalContext::new().unwrap();
     let shaders = ShaderLibrary::new(ctx.device()).unwrap();
-    let ops = NanoOps::new(&shaders).unwrap();
+    let ops = YowieOps::new(&shaders).unwrap();
     let dev = ctx.device();
 
     let mut seed = 0x55aa_1234_u64;
@@ -929,7 +929,7 @@ fn qsa_nvme_kv_spill_centroid_and_dma_fetch_roundtrip() {
     }
     let ctx = MetalContext::new().unwrap();
     let shaders = ShaderLibrary::new(ctx.device()).unwrap();
-    let ops = NanoOps::new(&shaders).unwrap();
+    let ops = YowieOps::new(&shaders).unwrap();
     let dev = ctx.device();
 
     let mut store = QsaNvmeKvStore::new(&ctx, 1, KvFormat::Q4, 256, None).unwrap();
@@ -1021,7 +1021,7 @@ fn qsa_nvme_kv_spill_centroid_and_dma_fetch_roundtrip() {
         ranked.contains(&50),
         "fine 16-token sub-block centroid must rescue buried needle page 50 (got {ranked:?})"
     );
-    assert_eq!(ranked.len(), nano_metal::nvme_kv::QSA_DEFAULT_TOP_K_PAGES);
+    assert_eq!(ranked.len(), yowie_metal::nvme_kv::QSA_DEFAULT_TOP_K_PAGES);
 
     let q_zero = vec![0.1_f32; 8 * 256];
     let picked = store.select_top_k_pages(0, &q_zero, num_pages as u32);
@@ -1144,7 +1144,7 @@ fn synthetic_yowie_engine_prefill_decode_score_and_async_handle() {
 
     let mut profile = MemoryProfile::for_budget(4 << 30);
     profile.prefill_rows = 128;
-    let mut engine = NanoEngine::open_with_profile(&path, profile).unwrap();
+    let mut engine = YowieEngine::open_with_profile(&path, profile).unwrap();
     let (pos, delta, resident, ckpts, prefill_rows) = engine.calibration_test_state();
     assert_eq!((pos, delta, resident, ckpts), (0, 0, 0, 0));
     assert_eq!(prefill_rows, 128);
@@ -1195,11 +1195,11 @@ fn synthetic_yowie_engine_prefill_decode_score_and_async_handle() {
         );
     });
 
-    // Verify 1M-context NVMe QSA overflow inside full 24-layer NanoEngine when prompt exceeds hot_kv_capacity!
+    // Verify 1M-context NVMe QSA overflow inside full 24-layer YowieEngine when prompt exceeds hot_kv_capacity!
     let mut nvme_prof = MemoryProfile::for_budget(4 << 30);
     nvme_prof.prefill_rows = 64;
     nvme_prof.hot_kv_capacity = 128;
-    let mut nvme_eng = NanoEngine::open_with_profile(&path, nvme_prof).unwrap();
+    let mut nvme_eng = YowieEngine::open_with_profile(&path, nvme_prof).unwrap();
     assert!(!nvme_eng.nvme_spilled());
     let long_prompt: Vec<u32> = (0..192_u32).map(|i| 10 + (i % 50)).collect();
     let nvme_top = nvme_eng
@@ -1228,7 +1228,7 @@ fn synthetic_yowie_engine_prefill_decode_score_and_async_handle() {
     for rows in [128usize, 512] {
         let mut prof = MemoryProfile::for_budget(4 << 30);
         prof.prefill_rows = rows;
-        let mut eng = NanoEngine::open_with_profile(&path, prof).unwrap();
+        let mut eng = YowieEngine::open_with_profile(&path, prof).unwrap();
         let scores = eng.score_tokens(&chunk_prompt).unwrap();
         chunk_tops.push(scores.iter().map(|s| s.top).collect::<Vec<_>>());
         let mut params = SamplingParams::greedy();
@@ -1265,7 +1265,7 @@ fn synthetic_yowie_engine_prefill_decode_score_and_async_handle() {
 #[expect(unsafe_code)]
 fn mtp_pre_fc_concat_and_leviathan_rejection_sampling_invariants() {
     use crate::sampler::Sampler;
-    use nano_metal::sampling::TopKCandidate;
+    use yowie_metal::sampling::TopKCandidate;
 
     // 1. GPU vs CPU parity for `mc_mtp_pre_fc_concat` with non-zero input byte offsets and 3 rows.
     if !gpu_available() {
@@ -1274,7 +1274,7 @@ fn mtp_pre_fc_concat_and_leviathan_rejection_sampling_invariants() {
     let ctx = MetalContext::new().expect("Metal device");
     let dev = ctx.device();
     let lib = ShaderLibrary::new(dev).expect("ShaderLibrary");
-    let ops = NanoOps::new(&lib).expect("NanoOps");
+    let ops = YowieOps::new(&lib).expect("YowieOps");
     let dim = 2048_usize;
     let rows = 3_usize;
     let eps = 1e-6_f32;
@@ -1411,8 +1411,8 @@ fn mtp_pre_fc_concat_and_leviathan_rejection_sampling_invariants() {
 #[test]
 #[expect(unsafe_code)]
 fn int8_matmul_mpp_and_ane_stage_int3_int8_parity() {
-    use nano_metal::ane::{AneKernels, Surface, SurfaceLayout};
-    use nano_metal::projection::Int8Matrix;
+    use yowie_metal::ane::{AneKernels, Surface, SurfaceLayout};
+    use yowie_metal::projection::Int8Matrix;
 
     if !gpu_available() {
         return;
@@ -1524,7 +1524,7 @@ fn int8_matmul_mpp_and_ane_stage_int3_int8_parity() {
     let s_stride = s3_s.layout().stride / 2;
     let staged_w = unsafe { s3_w.buffer().as_slice::<i8>() };
     let staged_s = unsafe { s3_s.buffer().as_slice::<half::f16>() };
-    let row_c = (cols / 64) * nano_metal::projection::INT3_GROUP_BYTES;
+    let row_c = (cols / 64) * yowie_metal::projection::INT3_GROUP_BYTES;
     let row_g = (cols / 64) * 4;
     for r in 0..rows {
         let row_ref = dequantize_int3_g64_row(
@@ -1558,7 +1558,7 @@ fn gdn_recurrence_chunked_prefill_matches_whole_run() {
     }
     let ctx = MetalContext::new().unwrap();
     let shaders = ShaderLibrary::new(ctx.device()).expect("shaders");
-    let ops = NanoOps::new(&shaders).unwrap();
+    let ops = YowieOps::new(&shaders).unwrap();
     let dev = ctx.device();
     let mut seed = 0x9e37_79b9_u64;
     let mut qkv: Vec<f32> = (0..TOKENS * COLS).map(|_| lcg(&mut seed) * 0.1).collect();

@@ -218,7 +218,7 @@ kernel void int8_matvec_swiglu(
     #pragma clang loop unroll(full)
     for (uint r = 0; r < 2; ++r) {
         if (lane == r && first_row + r < rows) {
-            output[first_row + r] = nano_silu(sums[r]) * sums[2 + r];
+            output[first_row + r] = yowie_silu(sums[r]) * sums[2 + r];
         }
     }
 }
@@ -389,7 +389,7 @@ kernel void ptq1_matvec_swiglu(
     #pragma clang loop unroll(full)
     for (uint row = 0; row < 4; ++row) {
         if (lane == 0 && first_row + row < rows) {
-            output[first_row + row] = nano_silu(sums[row]) * sums[4 + row];
+            output[first_row + row] = yowie_silu(sums[row]) * sums[4 + row];
         }
     }
 }

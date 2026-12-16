@@ -30,7 +30,7 @@ kernel void mc_rms(
         const float value = input[ulong(row) * stride + i];
         square_sum = fma(value, value, square_sum);
     }
-    const float sum = nano_group_sum<128>(square_sum, tid, partial);
+    const float sum = yowie_group_sum<128>(square_sum, tid, partial);
     const float inverse = rsqrt(sum / float(dimension) + epsilon);
     for (uint i = tid; i < dimension; i += 128) {
         const ulong index = ulong(row) * stride + i;
@@ -60,7 +60,7 @@ kernel void mc_rms_fwht512(
         const float value = input[row_base + i];
         square_sum = fma(value, value, square_sum);
     }
-    const float sum = nano_group_sum<64>(square_sum, tid, partial);
+    const float sum = yowie_group_sum<64>(square_sum, tid, partial);
     const float inverse = rsqrt(sum / float(dimension) + epsilon);
     const uint blocks_per_row = dimension / 512;
     for (uint b = 0; b < blocks_per_row; ++b) {
@@ -109,7 +109,7 @@ kernel void mc_add_rms(
         row_s[i] = s;
         square_sum = fma(s, s, square_sum);
     }
-    const float sum = nano_group_sum<128>(square_sum, tid, partial);
+    const float sum = yowie_group_sum<128>(square_sum, tid, partial);
     const float inverse = rsqrt(sum / float(dimension) + epsilon);
     for (uint i = tid; i < dimension; i += 128) {
         row_n[i] = row_s[i] * inverse * weights[i];
@@ -140,7 +140,7 @@ kernel void mc_add_rms_fwht512(
         sum_out[row_base + i] = s;
         square_sum = fma(s, s, square_sum);
     }
-    const float sum = nano_group_sum<64>(square_sum, tid, partial);
+    const float sum = yowie_group_sum<64>(square_sum, tid, partial);
     const float inverse = rsqrt(sum / float(dimension) + epsilon);
     const uint blocks_per_row = dimension / 512;
     for (uint b = 0; b < blocks_per_row; ++b) {
@@ -162,7 +162,7 @@ kernel void mc_swiglu(
     constant uint &count [[buffer(3)]],
     uint i [[thread_position_in_grid]]
 ) {
-    if (i < count) output[i] = nano_silu(gate[i]) * up[i];
+    if (i < count) output[i] = yowie_silu(gate[i]) * up[i];
 }
 
 // ----------------------------------------------------------------------------
@@ -192,7 +192,7 @@ static inline void mc_conv_impl(
         h0 = h1;
         h1 = h2;
         h2 = input[index];
-        output[index] = nano_silu(sum);
+        output[index] = yowie_silu(sum);
         if (token + 1 == commit_tokens) {
             final_history[h] = h0;
             final_history[h + 1] = h1;
@@ -211,7 +211,7 @@ static inline void mc_l2_qk_impl(
     // 32 Q/K heads of 128 each = first 4096 floats of the 6144-wide row
     const uint index = (head / 32) * MC_CONV_CHANNELS + (head % 32) * 128 + tid;
     const float value = qkv[index];
-    const float sum = nano_group_sum<128>(value * value, tid, partial);
+    const float sum = yowie_group_sum<128>(value * value, tid, partial);
     qkv[index] = value / max(sqrt(sum), epsilon);
 }
 
@@ -230,7 +230,7 @@ static inline void mc_decay_impl(
     const float x = alpha[head] + dt[h];
     const float softplus = x > 20.0f ? x : log(1.0f + exp(x));
     decay[head] = exp(a[h] * softplus);
-    beta[head] = nano_sigmoid(raw_beta[head]);
+    beta[head] = yowie_sigmoid(raw_beta[head]);
 }
 
 // Fused conv + L2 Q/K norm + decay/beta over a block of tokens.
@@ -278,7 +278,7 @@ kernel void mc_conv_l2_decay(
                 h0 = h1;
                 h1 = h2;
                 h2 = x;
-                const float c = nano_silu(sum);
+                const float c = yowie_silu(sum);
                 conv_vals[token] = c;
                 if (group >= 32) {
                     output[index] = c;
@@ -539,8 +539,8 @@ kernel void mc_gdn_post(
     threadgroup float partial[4];
     const uint index = head * 128 + tid;
     const float value = input[index];
-    const float sum = nano_group_sum<128>(value * value, tid, partial);
-    output[index] = value * rsqrt(sum / 128.0f + epsilon) * weights[tid] * nano_silu(gate[index]);
+    const float sum = yowie_group_sum<128>(value * value, tid, partial);
+    output[index] = value * rsqrt(sum / 128.0f + epsilon) * weights[tid] * yowie_silu(gate[index]);
 }
 
 
@@ -553,7 +553,7 @@ kernel void mc_lt2_silu(
     constant uint &count [[buffer(1)]],
     uint gid [[thread_position_in_grid]]
 ) {
-    if (gid < count) x[gid] = nano_silu(x[gid]);
+    if (gid < count) x[gid] = yowie_silu(x[gid]);
 }
 
 // `out[t, d] = h_pre[t, d] + sigmoid(step_gate[d]) * delta[t, d]`
@@ -568,7 +568,7 @@ kernel void mc_lt2_bridge_mix(
 ) {
     if (gid >= tokens * dimension) return;
     const uint d = gid % dimension;
-    output[gid] = fma(nano_sigmoid(step_gate[d]), delta[gid], h_pre[gid]);
+    output[gid] = fma(yowie_sigmoid(step_gate[d]), delta[gid], h_pre[gid]);
 }
 
 // Learned halting probability `p_halt = sigmoid(dot(RMSNorm(h_t, halt_norm), halt_w) + halt_b)`
@@ -590,14 +590,14 @@ kernel void mc_lt2_halt_score(
         const float v = hidden[i];
         sq = fma(v, v, sq);
     }
-    const float inv = rsqrt(nano_group_sum<128>(sq, tid, partial) / float(dimension) + epsilon);
+    const float inv = rsqrt(yowie_group_sum<128>(sq, tid, partial) / float(dimension) + epsilon);
     float acc = 0.0f;
     for (uint i = tid; i < dimension; i += 128) {
         acc = fma(hidden[i] * inv * halt_norm[i], halt_w[i], acc);
     }
-    const float dot_val = nano_group_sum<128>(acc, tid, partial);
+    const float dot_val = yowie_group_sum<128>(acc, tid, partial);
     if (tid == 0) {
-        out_prob[0] = nano_sigmoid(dot_val + halt_b[0]);
+        out_prob[0] = yowie_sigmoid(dot_val + halt_b[0]);
     }
 }
 
@@ -678,8 +678,8 @@ kernel void mc_mtp_pre_fc_concat(
         sq_e = fma(ve, ve, sq_e);
         sq_h = fma(vh, vh, sq_h);
     }
-    const float inv_e = rsqrt(nano_group_sum<128>(sq_e, tid, partial_e) / float(dimension) + epsilon);
-    const float inv_h = rsqrt(nano_group_sum<128>(sq_h, tid, partial_h) / float(dimension) + epsilon);
+    const float inv_e = rsqrt(yowie_group_sum<128>(sq_e, tid, partial_e) / float(dimension) + epsilon);
+    const float inv_h = rsqrt(yowie_group_sum<128>(sq_h, tid, partial_h) / float(dimension) + epsilon);
     for (uint i = tid; i < dimension; i += 128) {
         output[out_base + i] = embeds[in_base + i] * inv_e * w_embed[i];
         output[out_base + dimension + i] = hidden[in_base + i] * inv_h * w_hidden[i];

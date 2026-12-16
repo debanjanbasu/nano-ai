@@ -1,6 +1,6 @@
-//! Sampler and exact distribution-preserving speculative verification for `nano-ai`.
+//! Sampler and exact distribution-preserving speculative verification for `yowie`.
 
-use nano_metal::sampling::TopKCandidate;
+use yowie_metal::sampling::TopKCandidate;
 
 #[derive(Debug, Clone)]
 pub struct SamplingParams {
@@ -88,9 +88,9 @@ impl Sampler {
         if self.is_greedy() {
             1
         } else if self.params.top_k == 0 {
-            nano_metal::sampling::MAX_TOP_K
+            yowie_metal::sampling::MAX_TOP_K
         } else {
-            self.params.top_k.clamp(1, nano_metal::sampling::MAX_TOP_K)
+            self.params.top_k.clamp(1, yowie_metal::sampling::MAX_TOP_K)
         }
     }
 

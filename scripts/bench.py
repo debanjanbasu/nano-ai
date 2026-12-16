@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Modern SWE, systems coding, reasoning, and multimodal vision benchmark suite for Yowie-2B.
 
-Evaluates compiled `./target/release/nano-ai` (served over localhost HTTP for zero reload overhead) on:
+Evaluates compiled `./target/release/yowie` (served over localhost HTTP for zero reload overhead) on:
   1. MultiPL-E Rust (`nuprl/MultiPL-E` humaneval-rs) — compiled & executed `rustc` pass@1
   2. MultiPL-E TypeScript (`nuprl/MultiPL-E` humaneval-ts) — executed Node TS pass@1
   3. SWE-bench Verified (`princeton-nlp/SWE-bench_Verified`) — 4-way bug file localization
@@ -54,7 +54,7 @@ def http_json(url: str, payload: dict[str, Any] | None = None, timeout: float = 
         return json.loads(resp.read().decode("utf-8"))
 
 
-class NanoServer:
+class YowieServer:
     def __init__(self, bin_path: Path, model_path: Path) -> None:
         self.port = free_port()
         self.base = f"http://127.0.0.1:{self.port}"
@@ -68,14 +68,14 @@ class NanoServer:
         while time.time() < deadline:
             if self.proc.poll() is not None:
                 err = self.proc.stderr.read() if self.proc.stderr else ""
-                raise RuntimeError(f"nano-ai serve exited early ({self.proc.returncode}): {err}")
+                raise RuntimeError(f"yowie serve exited early ({self.proc.returncode}): {err}")
             try:
                 http_json(f"{self.base}/health", timeout=2.0)
                 return
             except Exception:
                 time.sleep(0.25)
         self.close()
-        raise RuntimeError("timed out waiting for nano-ai serve /health")
+        raise RuntimeError("timed out waiting for yowie serve /health")
 
     def chat(
         self,
@@ -428,7 +428,7 @@ def bench_model(
     }
     tps_list: list[float] = []
     _request_errors.clear()
-    srv = NanoServer(bin_path, model_path)
+    srv = YowieServer(bin_path, model_path)
     try:
         # 1. MultiPL-E Rust
         if rs_n > 0:
@@ -707,7 +707,7 @@ def bench_model(
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--bin", type=Path, default=Path("target/release/nano-ai"))
+    ap.add_argument("--bin", type=Path, default=Path("target/release/yowie"))
     ap.add_argument("--model", type=Path, default=Path("models/yowie-2b/yowie-2b.bin"))
     ap.add_argument("--label", type=str, default="Yowie-2B")
     ap.add_argument("--rust", type=int, default=10)

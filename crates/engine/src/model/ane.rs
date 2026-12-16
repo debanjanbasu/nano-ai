@@ -1,9 +1,9 @@
 use super::{
     ANE_MAX_ROWS, AneFfnOffload, AneState, CALIBRATION_LAYERS, CommandBatch, Error, FFN, Instant,
-    MemoryProfile, NanoEngine, WIDTH, check_rows_and_tolerance, relative_difference,
+    MemoryProfile, YowieEngine, WIDTH, check_rows_and_tolerance, relative_difference,
 };
 
-impl NanoEngine {
+impl YowieEngine {
     #[must_use]
     pub fn device_name(&self) -> String {
         self.ctx.device_name()
@@ -60,7 +60,7 @@ impl NanoEngine {
     #[expect(unsafe_code)]
     pub(super) fn check_ane(
         &mut self,
-        prog: &nano_metal::ane::Program,
+        prog: &yowie_metal::ane::Program,
     ) -> crate::Result<Result<Box<AneFfnOffload>, String>> {
         let mut offload = AneFfnOffload::new(&self.ctx, &self.shaders, prog)?;
         if !offload.resolve_ffn_handles(&self.artifact)? {

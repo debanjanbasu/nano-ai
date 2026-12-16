@@ -1,9 +1,9 @@
 import SwiftUI
 
-import CNanoAI
+import CYowie
 
 @main
-struct NanoAIApp: App {
+struct YowieApp: App {
     var body: some Scene {
         WindowGroup { ContentView() }
     }
@@ -23,12 +23,12 @@ private func runEngine(modelDir: String = documents, prompt: String, image: Stri
         let report = modelDir.withCString { dir in
             prompt.withCString { text in
                 if let image {
-                    return image.withCString { nano_ai_run(dir, text, $0) }
+                    return image.withCString { yowie_run(dir, text, $0) }
                 }
-                return nano_ai_run(dir, text, nil)
+                return yowie_run(dir, text, nil)
             }
         }
-        defer { nano_ai_free(report) }
+        defer { yowie_free(report) }
         return report.map { String(cString: $0) } ?? #"{"error":"no report"}"#
     }.value
 }
@@ -36,7 +36,7 @@ private func runEngine(modelDir: String = documents, prompt: String, image: Stri
 /// Opens the engine on the engine thread ahead of Run.
 private func warmEngine() async {
     await Task.detached(priority: .utility) {
-        _ = documents.withCString { nano_ai_warm($0) }
+        _ = documents.withCString { yowie_warm($0) }
     }.value
 }
 

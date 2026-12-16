@@ -1,6 +1,6 @@
 use super::{
     BufferCopyRequest, CONV_CHANNELS, CommandBatch, Error, GDN_DIM, GDN_HEADS, MetalBuffer,
-    NanoEngine, PrefixCheckpoint, WIDTH,
+    YowieEngine, PrefixCheckpoint, WIDTH,
 };
 
 /// Encoded checkpoint copy batch plus the buffers it fills; created by
@@ -34,7 +34,7 @@ struct RestoreBatch {
     tokens: Vec<u32>,
 }
 
-impl NanoEngine {
+impl YowieEngine {
     pub fn reset(&mut self) {
         self.position = 0;
         self.mtp_pos = 0;
@@ -335,7 +335,7 @@ impl NanoEngine {
         }
     }
 
-    pub(super) fn restore_failed(&mut self, ckpt_idx: usize, e: nano_metal::Error) -> Error {
+    pub(super) fn restore_failed(&mut self, ckpt_idx: usize, e: yowie_metal::Error) -> Error {
         self.reset();
         self.prefix_cache.swap_remove(ckpt_idx);
         e.into()

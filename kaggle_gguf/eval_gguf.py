@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Standalone Kaggle kernel: bleeding-edge comparison models on bench.py suites.
 
-Evaluates, with the EXACT prompts and scorers from scripts/bench.py (nano-ai
+Evaluates, with the EXACT prompts and scorers from scripts/bench.py (yowie
 repo), on greedy HF generate():
   1. MultiPL-E Rust  (nuprl/MultiPL-E humaneval-rs)   — rustc pass@1, n=10
   2. MultiPL-E TS    (nuprl/MultiPL-E humaneval-ts)   — Node pass@1, n=10
@@ -14,7 +14,7 @@ repo), on greedy HF generate():
 Scorer helpers below are copied verbatim from scripts/bench.py. Results are
 written after EACH suite to /kaggle/working/results.json (fallback
 ./results.json) so a late OOM/timeout does not lose earlier suites.
-No imports from the nano-ai repo: this file must run standalone on Kaggle.
+No imports from the yowie repo: this file must run standalone on Kaggle.
 """
 
 from __future__ import annotations

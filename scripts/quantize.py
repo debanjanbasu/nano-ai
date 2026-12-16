@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Sequential layer-by-layer AWQ channel smoothing + Cholesky GPTQ INT4_G64 quantizer
-for Qwen3.5-2B / Yowie-2B (zero runtime overhead: outputs exact nano-engine INT4_G64
+for Qwen3.5-2B / Yowie-2B (zero runtime overhead: outputs exact yowie-engine INT4_G64
 codes + full-f16 (scale, bias) groups + AWQ-folded F32 norms + BF16 in_proj_a/b).
 """
 from __future__ import annotations
@@ -235,8 +235,8 @@ def gptq_quantize_int4_g64(
     """Exact Cholesky GPTQ for INT4_G64 (blocksize=64 aligned with group size 64, full f16 scale/bias).
     Returns:
       - w_dequant [R, C] float32 on CPU
-      - codes_u8  [R, C // 2] uint8 (nano-engine packed nibbles: c0 | (c1 << 4))
-      - groups_u8 [R, (C // 64) * 4] uint8 (nano-engine little-endian half2(scale, bias))
+      - codes_u8  [R, C // 2] uint8 (yowie-engine packed nibbles: c0 | (c1 << 4))
+      - groups_u8 [R, (C // 64) * 4] uint8 (yowie-engine little-endian half2(scale, bias))
     """
     R, C = w_cpu.shape
     assert C % 64 == 0

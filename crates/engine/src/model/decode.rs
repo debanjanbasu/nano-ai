@@ -1,12 +1,12 @@
 use super::{
     BufferCopyRequest, CommandBatch, EPSILON, Error, GenerationReport, IMAGE_TOKEN_ID, Instant,
     LOOP_CONFIRM_HITS, LOOP_THINK_FLOOR, MAX_CONTEXT_TOKENS, MAX_VERIFY_TOKENS, MTP_MAX_DRAFTS,
-    NATIVE_CONTEXT_TOKENS, NanoEngine, PendingDrafts, PreparedImage, Rope, Sampler, SamplingParams,
+    NATIVE_CONTEXT_TOKENS, YowieEngine, PendingDrafts, PreparedImage, Rope, Sampler, SamplingParams,
     THINK_END_ID, THINK_START_ID, TOOL_CALL_START_ID, VOCAB, WIDTH, check_greedy_token,
     detect_degenerate_cycle, lookup_ngram_draft_adaptive,
 };
 
-impl NanoEngine {
+impl YowieEngine {
     /// Asynchronously prefill and decode `prompt_ids`, awaiting GPU completion through Metal 4
     /// commit feedback.
     pub async fn generate_ids_streaming_async(
@@ -675,7 +675,7 @@ impl NanoEngine {
                                         );
                                     }
                                 }
-                                Ok::<(), nano_metal::Error>(())
+                                Ok::<(), yowie_metal::Error>(())
                             })?;
                             for rstate in &mut self.recurrent {
                                 std::mem::swap(&mut rstate.state, &mut rstate.rollback_state);

@@ -2,18 +2,18 @@
 
 use std::sync::{Arc, mpsc};
 
-use nano_metal::ane::{self, AneKernels, Binding, Handoff, Program, Surface, SurfaceLayout};
-use nano_metal::batch::CommandBatch;
-use nano_metal::buffer::MetalBuffer;
-use nano_metal::context::MetalContext;
-use nano_metal::projection::AnyMatrix;
-use nano_metal::shaders::ShaderLibrary;
+use yowie_metal::ane::{self, AneKernels, Binding, Handoff, Program, Surface, SurfaceLayout};
+use yowie_metal::batch::CommandBatch;
+use yowie_metal::buffer::MetalBuffer;
+use yowie_metal::context::MetalContext;
+use yowie_metal::projection::AnyMatrix;
+use yowie_metal::shaders::ShaderLibrary;
 
 use super::{JOB_BOUND, MilFunction, finish_and_check, fp16, spawn_compile};
 use crate::artifact::MappedArtifact;
 
 const VIS_ANE_ROWS: [u32; 2] = [256, 1024];
-const VIS_CACHE_TAG: &str = "nano-ai-yowie-2b-vision";
+const VIS_CACHE_TAG: &str = "yowie-2b-vision";
 const VIS_WIDTH: u32 = 1024;
 const VIS_FFN: u32 = 4096;
 const VIS_MAX_ROWS: u32 = 1024;
@@ -391,7 +391,7 @@ impl VisionAneState {
         if let Some(reason) = ane::unavailable() {
             return Self::Off(reason);
         }
-        match spawn_compile("nano-vis-ane-compile", vision_program_text(), VIS_CACHE_TAG) {
+        match spawn_compile("yowie-vis-ane-compile", vision_program_text(), VIS_CACHE_TAG) {
             Ok(receiver) => Self::Pending(receiver),
             Err(e) => Self::Off(format!("compile thread: {e}")),
         }

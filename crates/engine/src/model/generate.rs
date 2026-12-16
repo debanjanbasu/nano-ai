@@ -1,12 +1,12 @@
 use super::{
     ANE_MIN_ROWS, EncodedImage, Error, GenerationReport, GreedyRowResult, IM_END_ID,
-    IMAGE_TOKEN_ID, Instant, LoraAdapter, MAX_VERIFY_TOKENS, NEWLINE_ID, NanoEngine, PreparedImage,
+    IMAGE_TOKEN_ID, Instant, LoraAdapter, MAX_VERIFY_TOKENS, NEWLINE_ID, YowieEngine, PreparedImage,
     Sampler, SamplingParams, THINK_END_ID, VISION_END_ID, VISION_START_ID, VisionAneOffload,
     VisionAneState, VisionEncoder, block_on_future, compute_mrope_positions,
     detect_degenerate_cycle,
 };
 
-impl NanoEngine {
+impl YowieEngine {
     /// Generate a completion from `prompt_ids` with adaptive N-gram prompt-lookup speculation.
     pub fn generate_ids(
         &mut self,

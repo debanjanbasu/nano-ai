@@ -1,5 +1,5 @@
-use nano_engine::model::{NanoEngine, WIDTH};
-use nano_engine::sampler::SamplingParams;
+use yowie_engine::model::{YowieEngine, WIDTH};
+use yowie_engine::sampler::SamplingParams;
 
 // No server-side generation cap: absent/invalid `max_tokens` means
 // generate until EOS/stop/disconnect; the engine bounds it at the
@@ -158,7 +158,7 @@ pub(super) fn parse_chat_body(body: &[u8]) -> Result<ChatInput, &'static str> {
     {
         return Err("prompt cannot be empty");
     }
-    let formatted = NanoEngine::format_chat_messages(&messages, None);
+    let formatted = YowieEngine::format_chat_messages(&messages, None);
 
     // Honor a valid positive `max_tokens` / `max_completion_tokens` (the
     // latter wins); anything else (absent, zero, negative, non-integer)

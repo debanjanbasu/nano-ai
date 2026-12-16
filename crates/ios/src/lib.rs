@@ -6,13 +6,13 @@ use std::path::Path;
 use std::sync::{Mutex, PoisonError, mpsc};
 use std::time::Instant;
 
-use nano_engine::model::NanoEngine;
-use nano_engine::sampler::SamplingParams;
-use nano_metal::memory::{budget, usage};
+use yowie_engine::model::YowieEngine;
+use yowie_engine::sampler::SamplingParams;
+use yowie_metal::memory::{budget, usage};
 
 const YOWIE_FILE: &str = "yowie-2b.bin";
 
-type Slot = Option<(String, Box<NanoEngine>)>;
+type Slot = Option<(String, Box<YowieEngine>)>;
 type Job = Box<dyn FnOnce(&mut Slot) + Send>;
 
 /// Jobs for the single thread that owns the Metal engine.
@@ -63,16 +63,16 @@ fn resolve_model_path(model_dir: &str) -> std::path::PathBuf {
 }
 
 /// Open `yowie-2b.bin` inside `model_dir` once (or reopen when `model_dir` changes).
-fn engine<'a>(slot: &'a mut Slot, model_dir: &str) -> nano_engine::Result<&'a mut NanoEngine> {
+fn engine<'a>(slot: &'a mut Slot, model_dir: &str) -> yowie_engine::Result<&'a mut YowieEngine> {
     if slot.as_ref().is_none_or(|(dir, _)| dir != model_dir) {
         *slot = None;
         let yowie_path = resolve_model_path(model_dir);
-        let loaded = Box::new(NanoEngine::open(&yowie_path)?);
+        let loaded = Box::new(YowieEngine::open(&yowie_path)?);
         *slot = Some((model_dir.to_owned(), loaded));
     }
     slot.as_mut()
         .map(|(_, engine)| engine.as_mut())
-        .ok_or_else(|| nano_engine::Error::InvalidArgument("engine not open".into()))
+        .ok_or_else(|| yowie_engine::Error::InvalidArgument("engine not open".into()))
 }
 
 fn run(
@@ -80,7 +80,7 @@ fn run(
     model_dir: &str,
     prompt: &str,
     image: Option<&str>,
-) -> nano_engine::Result<serde_json::Value> {
+) -> yowie_engine::Result<serde_json::Value> {
     let start = Instant::now();
     let engine = engine(slot, model_dir)?;
     let open_ms = start.elapsed().as_secs_f64() * 1e3;
@@ -92,7 +92,7 @@ fn run(
         let bytes = std::fs::read(Path::new(model_dir).join(img_rel))?;
         engine.generate_multimodal(&bytes, prompt, params)?
     } else {
-        let formatted = NanoEngine::format_chat_prompt(prompt);
+        let formatted = YowieEngine::format_chat_prompt(prompt);
         let ids = engine.encode_text(&formatted)?;
         engine.generate_ids(&ids, params)?
     };
@@ -115,14 +115,14 @@ fn run(
 }
 
 /// Run one prompt against `yowie-2b.bin` in `model_dir` and return a JSON report to release
-/// with `nano_ai_free`. `image_path` (relative to `model_dir`, may be null) attaches an image.
+/// with `yowie_free`. `image_path` (relative to `model_dir`, may be null) attaches an image.
 ///
 /// # Safety
 ///
 /// `model_dir` and `prompt` must be valid NUL-terminated strings; `image_path` may be null.
 #[expect(unsafe_code)]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nano_ai_run(
+pub unsafe extern "C" fn yowie_run(
     model_dir: *const c_char,
     prompt: *const c_char,
     image_path: *const c_char,
@@ -145,7 +145,7 @@ pub unsafe extern "C" fn nano_ai_run(
 }
 
 /// Warm-open `Yowie-2B` in `model_dir` ahead of user submission. Only opens the
-/// engine — it does not prefill any prompt text (the next `nano_ai_run` still
+/// engine — it does not prefill any prompt text (the next `yowie_run` still
 /// prefills the full prompt).
 ///
 /// # Safety
@@ -153,22 +153,22 @@ pub unsafe extern "C" fn nano_ai_run(
 /// `model_dir` must be a valid NUL-terminated string.
 #[expect(unsafe_code)]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nano_ai_warm(model_dir: *const c_char) -> bool {
+pub unsafe extern "C" fn yowie_warm(model_dir: *const c_char) -> bool {
     // SAFETY: caller passes NUL-terminated C strings.
     let dir = unsafe { CStr::from_ptr(model_dir).to_string_lossy().into_owned() };
     on_engine_thread(move |slot| engine(slot, &dir).is_ok()).unwrap_or(false)
 }
 
-/// Release a JSON report returned by `nano_ai_run`.
+/// Release a JSON report returned by `yowie_run`.
 ///
 /// # Safety
 ///
-/// `report` must come from `nano_ai_run` (or be null) and not be used afterwards.
+/// `report` must come from `yowie_run` (or be null) and not be used afterwards.
 #[expect(unsafe_code)]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nano_ai_free(report: *mut c_char) {
+pub unsafe extern "C" fn yowie_free(report: *mut c_char) {
     if !report.is_null() {
-        // SAFETY: `report` was produced by `CString::into_raw` in `nano_ai_run`.
+        // SAFETY: `report` was produced by `CString::into_raw` in `yowie_run`.
         drop(unsafe { CString::from_raw(report) });
     }
 }

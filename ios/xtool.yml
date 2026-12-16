@@ -1,4 +1,4 @@
 version: 1
-bundleID: com.debanjanbasu.nanoai
+bundleID: com.debanjanbasu.yowie
 entitlements:
   com.apple.developer.kernel.increased-memory-limit: true

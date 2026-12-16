@@ -655,62 +655,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nano-ai"
-version = "0.1.0"
-dependencies = [
- "console",
- "nano-engine",
- "serde_json",
- "syntect",
- "termimad",
- "tokio",
- "unicodeit",
-]
-
-[[package]]
-name = "nano-engine"
-version = "0.1.0"
-dependencies = [
- "bytemuck",
- "half",
- "image",
- "memmap2",
- "nano-metal",
- "regex-syntax",
- "serde",
- "serde_json",
- "sha2",
- "thiserror",
- "tokio",
- "unicode-normalization-alignments",
- "zstd",
-]
-
-[[package]]
-name = "nano-ios"
-version = "0.1.0"
-dependencies = [
- "nano-engine",
- "nano-metal",
- "serde_json",
-]
-
-[[package]]
-name = "nano-metal"
-version = "0.1.0"
-dependencies = [
- "block2",
- "bytemuck",
- "dispatch2",
- "objc2",
- "objc2-core-foundation",
- "objc2-foundation",
- "objc2-io-surface",
- "objc2-metal",
- "thiserror",
-]
-
-[[package]]
 name = "num-conv"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1380,6 +1324,62 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "56c1936c4cc7a1c9ab21a1ebb602eb942ba868cbd44a99cb7cdc5892335e1c85"
 dependencies = [
  "linked-hash-map",
+]
+
+[[package]]
+name = "yowie"
+version = "0.1.0"
+dependencies = [
+ "console",
+ "serde_json",
+ "syntect",
+ "termimad",
+ "tokio",
+ "unicodeit",
+ "yowie-engine",
+]
+
+[[package]]
+name = "yowie-engine"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "half",
+ "image",
+ "memmap2",
+ "regex-syntax",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "tokio",
+ "unicode-normalization-alignments",
+ "yowie-metal",
+ "zstd",
+]
+
+[[package]]
+name = "yowie-ios"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "yowie-engine",
+ "yowie-metal",
+]
+
+[[package]]
+name = "yowie-metal"
+version = "0.1.0"
+dependencies = [
+ "block2",
+ "bytemuck",
+ "dispatch2",
+ "objc2",
+ "objc2-core-foundation",
+ "objc2-foundation",
+ "objc2-io-surface",
+ "objc2-metal",
+ "thiserror",
 ]
 
 [[package]]

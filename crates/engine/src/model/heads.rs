@@ -1,12 +1,12 @@
 use super::{
-    BTreeMap, CommandBatch, EOS_TOKEN_ID, EPSILON, Error, IMAGE_TOKEN_ID, Instant, NanoEngine,
+    BTreeMap, CommandBatch, EOS_TOKEN_ID, EPSILON, Error, IMAGE_TOKEN_ID, Instant, YowieEngine,
     Rope, SYSTEM_ONE_LM_HEAD_MAX_OPTIONS, SystemOneAnswer, SystemOneRequest, SystemOneResponse,
     SystemOneUsage, VISION_END_ID, VISION_START_ID, VOCAB, WIDTH, block_on_future, build_answer,
     compute_mrope_positions, prepare_request, render_systemone_lm_head,
     render_systemone_visible_v1, softmax_logits,
 };
 
-impl NanoEngine {
+impl YowieEngine {
     /// Evaluate a `TypeSafe` System One request (`noul` / `choice` / `score`) in one prefill pass
     /// per question (`0` generated tokens), using native `lm_head` option-logit readout (with an
     /// optional swappable System One `LoRA` in `Region "aux"`), or `DecisionHead` when packed.

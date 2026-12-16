@@ -1,10 +1,10 @@
 use super::{
     BufferCopyRequest, CommandBatch, Error, FullAttentionCache, KV_HEADS, KvFormat, LoraTarget,
-    MAX_CONTEXT_TOKENS, MatrixHandle, MetalBuffer, NATIVE_CONTEXT_TOKENS, NanoEngine, PageCentroid,
+    MAX_CONTEXT_TOKENS, MatrixHandle, MetalBuffer, NATIVE_CONTEXT_TOKENS, YowieEngine, PageCentroid,
     QSA_PAGE_TOKENS, QSA_SUBBLOCK_TOKENS, QSA_SUBBLOCKS_PER_PAGE, WIDTH,
 };
 
-impl NanoEngine {
+impl YowieEngine {
     pub(super) fn project_layer_matrix(
         &self,
         batch: &mut CommandBatch,

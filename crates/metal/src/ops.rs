@@ -69,7 +69,7 @@ const FLASH_THREADGROUPS: u32 = 512;
 const DECODE_SPLIT_KEYS: u32 = 32;
 const DECODE_SPLITS: u32 = 128;
 
-/// Split-K partials for `NanoOps::attention_causal_block`, with room for `rows`
+/// Split-K partials for `YowieOps::attention_causal_block`, with room for `rows`
 /// (query row, key split) pairs: sized by the forward width, not the context length.
 pub struct AttentionWorkspace {
     pub partials: MetalBuffer,
@@ -87,7 +87,7 @@ impl AttentionWorkspace {
     }
 }
 
-pub struct NanoOps {
+pub struct YowieOps {
     rms: Pipeline,
     rms_fwht512: Pipeline,
     add: Pipeline,
@@ -125,7 +125,7 @@ fn dispatch_1d(encoder: &ComputeEncoder, groups: usize, threads: usize) {
     );
 }
 
-impl NanoOps {
+impl YowieOps {
     pub fn new(shaders: &ShaderLibrary) -> crate::Result<Self> {
         let make = |name: &str| shaders.pipeline(name);
         Ok(Self {

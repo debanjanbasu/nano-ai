@@ -4,7 +4,7 @@ use std::io::Write as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use nano_metal::projection::INT3_GROUP_BYTES;
+use yowie_metal::projection::INT3_GROUP_BYTES;
 use sha2::{Digest as _, Sha256};
 
 use crate::Error;

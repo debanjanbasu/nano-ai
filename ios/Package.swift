@@ -3,7 +3,7 @@ import Foundation
 import PackageDescription
 
 // Rust staticlib built by test-device.sh before `xtool dev build`:
-//   cargo build --release --offline -p nano-ios --target aarch64-apple-ios
+//   cargo build --release --offline -p yowie-ios --target aarch64-apple-ios
 let repoRoot = URL(fileURLWithPath: #filePath)
     .deletingLastPathComponent() // ios/
     .deletingLastPathComponent() // repo root
@@ -11,7 +11,7 @@ let repoRoot = URL(fileURLWithPath: #filePath)
 let rustLibDir = "\(repoRoot)/target/aarch64-apple-ios/release"
 
 let package = Package(
-    name: "NanoAI",
+    name: "Yowie",
     platforms: [
         .iOS(.v17),
     ],
@@ -19,21 +19,21 @@ let package = Package(
         // An xtool project should contain exactly one library product,
         // representing the main app.
         .library(
-            name: "NanoAI",
-            targets: ["NanoAI"]
+            name: "Yowie",
+            targets: ["Yowie"]
         ),
     ],
     targets: [
         .target(
-            name: "CNanoAI",
+            name: "CYowie",
             publicHeadersPath: "include"
         ),
         .target(
-            name: "NanoAI",
-            dependencies: ["CNanoAI"],
+            name: "Yowie",
+            dependencies: ["CYowie"],
             linkerSettings: [
                 .unsafeFlags([
-                    "-L\(rustLibDir)", "-lnano_ios",
+                    "-L\(rustLibDir)", "-lyowie_ios",
                     "-framework", "Metal", "-framework", "IOSurface",
                     "-framework", "CoreFoundation", "-liconv", "-lobjc",
                 ]),
