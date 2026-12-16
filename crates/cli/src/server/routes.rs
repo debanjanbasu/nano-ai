@@ -2,8 +2,10 @@ use super::body::{
     decode_inline_images_async, parse_chat_body, parse_dimensions, parse_embedding_input,
 };
 use super::http::{HttpRequest, engine_error_body, write_json_response};
-use super::stream::{Drain, StopScanner, build_chat_json, format_sse_chunk, trim_stops};
-use nano_engine::model::{AsyncEngineHandle, MAX_CONTEXT_TOKENS};
+use super::stream::{
+    Drain, StopScanner, build_chat_json, format_sse_chunk, hit_length_cap, trim_stops,
+};
+use nano_engine::model::AsyncEngineHandle;
 use nano_engine::system_one::SystemOneRequest;
 
 /// Handle one request; returns whether the connection may stay open
@@ -153,8 +155,7 @@ pub(super) async fn handle_request<
                 } else {
                     match gen_task.await {
                         Ok(Ok(rep)) => {
-                            length_end = rep.generated_tokens >= max_new_tokens
-                                || rep.prompt_tokens + rep.generated_tokens >= MAX_CONTEXT_TOKENS;
+                            length_end = hit_length_cap(&rep, max_new_tokens);
                             None
                         }
                         Ok(Err(e)) => Some(engine_error_body(&e).1),
@@ -251,10 +252,7 @@ pub(super) async fn handle_request<
             match gen_task.await {
                 Ok(Ok(rep)) => {
                     let (content, hit_stop) = trim_stops(&rep.text, &stops);
-                    let finish = if !hit_stop
-                        && (rep.generated_tokens >= max_new_tokens
-                            || rep.prompt_tokens + rep.generated_tokens >= MAX_CONTEXT_TOKENS)
-                    {
+                    let finish = if !hit_stop && hit_length_cap(&rep, max_new_tokens) {
                         "length"
                     } else {
                         "stop"

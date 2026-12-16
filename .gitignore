@@ -1,5 +1,4 @@
 /target/
-/.amp/
 *.DS_Store
 __pycache__/
 *.pyc

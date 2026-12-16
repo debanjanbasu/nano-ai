@@ -1,11 +1,9 @@
-use nano_engine::model::{MAX_CONTEXT_TOKENS, NanoEngine};
+use nano_engine::model::{NanoEngine, WIDTH};
 use nano_engine::sampler::SamplingParams;
 
-/// Generation cap when the client sends no valid `max_tokens`: without it a
-/// prompt whose completion never emits EOS runs to the full context window
-/// (measured >14k tokens / >230 s on some MATH-500 prompts), so clients time
-/// out while the server is still generating.
-pub(super) const DEFAULT_MAX_NEW_TOKENS: usize = 8192;
+// No server-side generation cap: absent/invalid `max_tokens` means
+// generate until EOS/stop/disconnect; the engine bounds it at the
+// remaining context window (`MAX_CONTEXT_TOKENS - position`).
 
 /// Decode standard base64 (ignoring ASCII whitespace) for inline `data:image/...;base64,...` URIs.
 pub(super) fn decode_base64(input: &str) -> Result<Vec<u8>, &'static str> {
@@ -164,17 +162,15 @@ pub(super) fn parse_chat_body(body: &[u8]) -> Result<ChatInput, &'static str> {
 
     // Honor a valid positive `max_tokens` / `max_completion_tokens` (the
     // latter wins); anything else (absent, zero, negative, non-integer)
-    // falls back to DEFAULT_MAX_NEW_TOKENS so a completion that never
-    // emits EOS terminates as `length` instead of running to context-full.
+    // is uncapped (`usize::MAX`) — the engine bounds generation at the
+    // remaining context window. Max-context mode is always on.
     let mut params = SamplingParams {
         max_new_tokens: v
             .get("max_completion_tokens")
             .or_else(|| v.get("max_tokens"))
             .and_then(nonneg_int)
             .filter(|&n| n > 0)
-            .map_or(DEFAULT_MAX_NEW_TOKENS, |n| {
-                (n as usize).min(MAX_CONTEXT_TOKENS)
-            }),
+            .map_or(usize::MAX, |n| n as usize),
         ..SamplingParams::default()
     };
     let greedy = if let Some(tv) = v.get("temperature") {
@@ -248,14 +244,14 @@ pub(super) fn parse_chat_body(body: &[u8]) -> Result<ChatInput, &'static str> {
 }
 
 pub(super) fn parse_dimensions(v: &serde_json::Value) -> Result<usize, &'static str> {
-    v.get("dimensions").map_or(Ok(2048), |d| {
+    v.get("dimensions").map_or(Ok(WIDTH), |d| {
         let n = d.as_u64().or_else(|| {
             d.as_f64()
                 .filter(|f| f.is_finite() && *f >= 0.0 && f.fract() == 0.0)
                 .map(|f| f as u64)
         });
         match n {
-            Some(n) if (64..=2048).contains(&n) => Ok(n as usize),
+            Some(n) if (64..=WIDTH as u64).contains(&n) => Ok(n as usize),
             _ => Err("`dimensions` must be an integer between 64 and 2048"),
         }
     })

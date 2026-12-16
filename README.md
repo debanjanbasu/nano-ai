@@ -13,12 +13,12 @@ Targets macOS / iOS 27.3+ (Xcode 27.3+ SDKs), Metal 4 (`MSL 4.1`), Swift 6, and 
      - **Optional Region `"aux"` (lazy-loaded when bundled):** Swappable BF16 System One `LoRA` adapter and auxiliary heads when needed; by default System One uses zero-overhead single-pass native `lm_head` logit readout (`0` output tokens, order-invariant across options).
 
 2. **Zero-Knob Defaults: Maximum Thinking & 1,048,576-Token (1M) Context**
-  - **Always-On Maximum Thinking (no token budget):** Native `<think>...</think>` reasoning runs uninterrupted until EOS on all devices, paired with DRY-C verbatim-loop detection and boundary-aligned `</think>` closing when thinking spirals. Generation always runs to the full 1M context ceiling; CLI generation is uncapped, while the HTTP server defaults to an 8192-token cap honoring client `max_tokens` (`finish_reason="length"` at the cap).
+  - **Always-On Maximum Thinking (no token budget):** Native reasoning blocks run uninterrupted until EOS on all devices, paired with DRY-C verbatim-loop detection and boundary-aligned think-block closing when thinking spirals. Generation always runs to the full 1M context ceiling; CLI and HTTP server are both uncapped by default (max-context mode), honoring only an explicit client `max_tokens` when sent (`finish_reason="length"` then, or at context-full).
    - **Full 1M Context via NVMe QSA Overflow:** Canvas 3D M-RoPE + Dynamic YaRN scaling + Hadamard-256 rotated Q4/Q8/F16 hot KV cache in unified RAM (`32K` hot on Mac, `4K` hot on 4 GB iPhone) spilling older 64-token pages to NVMe via `MTLIOCommandQueue` + `F_NOCACHE` with RAM-resident INT8 page centroids for top-K sparse DMA retrieval up to **`1,048,576` tokens**.
    - **Native MTP Speculative Decoding:** Lossless Leviathan rejection sampling verifying 2 chained MTP drafts (`T = 3` fused `int4_mv_3`, `int4_mv3_3`, `int4_mv_gdn_3`, `int4_mv_swiglu_3` kernels, with `int4_mv_4` ready for 4-row batches and fused K/V-only MTP prefill), seamlessly falling back to adaptive N-gram speculation during spilled long contexts.
 
 3. **All Apple Silicon Compute Units**
-   - **Metal 4 GPU + MPP:** Bandwidth-bound 1–4 row `INT4_G64` / `INT3_G64` SIMD matvecs (`int4_mv*`, `int3_mv*`), `simdgroup_float8x8` wide tiles, GQA split-K flash attention (`mc_attn_decode` / `mc_attn_flash`), and Metal Performance Primitives `matmul2d` (`shaders/mpp.metal`) for wide prefill GEMMs. GDN prefill uses the serial scan kernel (`mc_gdn_rows_4`, 512 threadgroups) parallelized across heads/rows; a chunkwise WY variant was parity-verified then reverted for being ~8× slower at real prefill sizes on Apple Silicon.
+  - **Metal 4 GPU + MPP:** Bandwidth-bound 1–4 row `INT4_G64` / `INT3_G64` SIMD matvecs (`int4_mv*`, `int3_mv*`), `simdgroup_float8x8` wide tiles, GQA split-K flash attention (`mc_attn_decode` / `mc_attn_flash`), and Metal Performance Primitives `matmul2d` (`shaders/mpp.metal`) for wide prefill GEMMs. GDN prefill uses the serial scan kernel (`mc_gdn_rows_4`, 512 threadgroups) parallelized across heads/rows; a chunkwise WY variant was tried and reverted for being ~8× slower at real prefill sizes on Apple Silicon (serial-scan chunked-prefill parity is regression-tested: `gdn_recurrence_chunked_prefill_matches_whole_run`).
    - **Apple Neural Engine (`AppleNeuralEngine.framework`):** Background-compiled fp16 MIL FFN offload (`ffn256`, `ffn512`, `2048 → 6144 → 2048` SwiGLU) using zero-copy `IOSurface` + `MTLSharedEvent` handoffs, auto-calibrated for both accuracy (`rel_err ≤ 0.01`) and speed against the GPU.
    - **CPU NEON & NVMe DMA:** Parallel Zstd-22 frame decoding + NEON `VLD4`/`VST4` byte-plane unshuffle, single-allocation vocabulary un-transpose, and asynchronous `MTLIOCommandQueue` page transfers.
 
@@ -26,12 +26,18 @@ Targets macOS / iOS 27.3+ (Xcode 27.3+ SDKs), Metal 4 (`MSL 4.1`), Swift 6, and 
 
 ### Hardware Throughput & Footprint (`models/yowie-2b/yowie-2b.bin`, `1,108.43 MiB`)
 
+Measured 2026-12-16 on an idle Apple M2 16 GB (`./target/release/nano-ai bench`; repeat decode runs vary ~±15%):
+
 | Device | Prefill | Decode (Native MTP) | Memory (Steady / Peak) | Vision RAM (Text) | ANE |
 | --- | --- | --- | --- | --- | --- |
-| **Apple M2 (16 GB)** | `1,499 tok/s` | `104.2 tok/s` plain / `109.6 tok/s` Rust | ~1.30 GiB | `0 MiB` (`vision_loaded: false`) | Enabled |
-| **iPhone SE 3 (A15, 4 GB)** | `337.6 tok/s` | **`44.4 tok/s`** (`59/71` MTP accepted) | `1,269 MiB` / **`1,343 MiB`** | `0 MiB` (`vision_loaded: false`) | Enabled |
+| **Apple M2 (16 GB)** | `1,079.7 tok/s` | `112.5 tok/s` plain / `100.4 tok/s` Rust | ~1.30 GiB | `0 MiB` (`vision_loaded: false`) | Enabled |
+| **iPhone SE 3 (A15, 4 GB)** | `337.6 tok/s`¹ | **`44.4 tok/s`**¹ (`59/71` MTP accepted) | `1,269 MiB` / **`1,343 MiB`** | `0 MiB` (`vision_loaded: false`) | Enabled |
+
+¹ iPhone figures are from the last verified on-device run; not re-measured 2026-12-16 (device bench blocked on Xcode provisioning re-auth — revoked certificate; re-authenticate the Apple ID in Xcode Settings → Accounts, then run `./ios/test-device.sh`). Memory figures likewise carried from the last verified runs. Optimization research/backlog: `docs/PERFORMANCE_RESEARCH_2026-12.md`; eval detail: `EVAL_REPORT.md`.
 
 ### Quality Benchmarks (`scripts/bench.py`, Zstd-22 AWQ+GPTQ `1,108.43 MiB`)
+
+> Sampling-era results (ran before the 2026-12-16 greedy-determinism fix in `scripts/bench.py`); treat as historical — see `EVAL_REPORT.md` for current measured status.
 
 | Benchmark | `Yowie-2B` (`1,108.43 MiB`) |
 | --- | --- |
@@ -54,7 +60,7 @@ crates/
   cli/       Async Tokio CLI (`chat`, `systemone`, `embed`, `convert`, `bench`) & OpenAI HTTP server (`serve`)
   ios/       Static library (`aarch64-apple-ios`) bridging `NanoEngine` into Swift 6
 shaders/     Metal 4 shaders (`ops.metal`, `projection.metal`, `sampling.metal`, `vision.metal`, `mpp.metal`, `ane.metal`, `lora.metal`)
-scripts/     Benchmark suite (`bench.py`), offline AWQ+GPTQ quantizer (`quantize.py`), Rust stdlib extractor (`extract_rust_nightly.py`)
+scripts/     Benchmark suite (`bench.py` + `eval_mac.sh`), offline AWQ+GPTQ quantizer (`quantize.py`), Rust stdlib extractor (`extract_rust_nightly.py`)
 ios/         SwiftUI & headless benchmark app (`./ios/test-device.sh`)
 models/      Unified single-file Zstd-22 artifact (`models/yowie-2b/yowie-2b.bin`)
 ```

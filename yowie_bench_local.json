@@ -49,6 +49,6 @@
     "passed": 4,
     "total": 4,
     "acc": 1.0,
-    "_note": "synthetic PIL-drawn documents (original .amp/in fixtures absent from checkout), same questions/scorer"
+    "_note": "synthetic PIL-drawn documents (original scripts/fixtures absent from checkout), same questions/scorer"
   }
 }

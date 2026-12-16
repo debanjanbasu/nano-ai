@@ -17,6 +17,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@nightly
       # Always build with the newest Xcode present on the runner image.
       - run: sudo xcode-select --switch "$(ls -d /Applications/Xcode_*.app | sort -V | tail -1)"
+      - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets
       - run: cargo test --workspace
       - run: cargo build --release --workspace

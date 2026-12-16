@@ -1,4 +1,4 @@
-use nano_engine::model::GenerationReport;
+use nano_engine::model::{GenerationReport, MAX_CONTEXT_TOKENS};
 
 pub(super) fn find_stop(text: &str, stops: &[String]) -> Option<usize> {
     stops.iter().filter_map(|s| text.find(s.as_str())).min()
@@ -70,6 +70,14 @@ pub(super) fn trim_stops(text: &str, stops: &[String]) -> (String, bool) {
         || (text.to_owned(), false),
         |pos| (text.get(..pos).unwrap_or(text).to_owned(), true),
     )
+}
+
+/// The completion ended by hitting its token cap (client `max_tokens` or the
+/// context window) rather than EOS or a stop sequence — the one condition
+/// both chat paths map to `OpenAI` `finish_reason: "length"`.
+pub(super) const fn hit_length_cap(rep: &GenerationReport, max_new_tokens: usize) -> bool {
+    rep.generated_tokens >= max_new_tokens
+        || rep.prompt_tokens + rep.generated_tokens >= MAX_CONTEXT_TOKENS
 }
 
 pub(super) fn build_chat_json(

@@ -3,7 +3,13 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-UDID=${UDID:?Set UDID to your device UDID}
+UDID=${UDID:-$(xcrun devicectl list devices 2>/dev/null | grep "iPhone SE" | grep "available" | grep -oE '[0-9A-F]{8}-[0-9A-F]{16}' | head -1)}
+if [[ -z "$UDID" ]]; then
+    echo "Error: No connected iPhone SE detected. Connect via USB and ensure Developer Mode is enabled."
+    echo "Or set UDID manually: UDID=00008110-001A44C63E10401E $0"
+    exit 1
+fi
+echo "Using device: $UDID"
 
 echo "== Xcode + Rust static lib build =="
 xcodebuild -project ios/NanoAI.xcodeproj -scheme NanoAI -configuration Release \

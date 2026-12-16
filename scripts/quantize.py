@@ -25,7 +25,7 @@ def load_calibration_tokens(tokenizer, n_samples: int = 64, seq_len: int = 512) 
     repo_root = Path(__file__).resolve().parents[1]
 
     # 1. Local MPS corpus (general prose, code, math reasoning)
-    mps_path = repo_root / ".amp/in/mps_corpus.json"
+    mps_path = repo_root / "scripts/fixtures/mps_corpus.json"
     if mps_path.exists():
         rows = json.loads(mps_path.read_text())
         for r in rows:
@@ -37,7 +37,7 @@ def load_calibration_tokens(tokenizer, n_samples: int = 64, seq_len: int = 512) 
                 texts.append(r)
 
     # 2. Local Rust nightly SFT (bleeding-edge Rust idioms & std/core/alloc)
-    rust_path = repo_root / ".amp/in/rust_nightly_sft.jsonl"
+    rust_path = repo_root / "scripts/fixtures/rust_nightly_sft.jsonl"
     if rust_path.exists():
         for line in rust_path.read_text().splitlines()[:120]:
             try:
@@ -63,7 +63,7 @@ def load_calibration_tokens(tokenizer, n_samples: int = 64, seq_len: int = 512) 
     if len(texts) == 0:
         raise SystemExit(
             "Calibration corpus is empty: no source texts were found. "
-            "Populate .amp/in/mps_corpus.json / rust_nightly_sft.jsonl or ensure repo source files exist."
+            "Populate scripts/fixtures/mps_corpus.json / rust_nightly_sft.jsonl or ensure repo source files exist."
         )
     # Interleave evenly across sources and pack into fixed `seq_len` chunks
     rng = np.random.default_rng(42)

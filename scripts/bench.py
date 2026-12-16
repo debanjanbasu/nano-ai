@@ -84,7 +84,11 @@ class NanoServer:
         t0 = time.time()
         payload: dict[str, Any] = {
             "model": "yowie-2b",
+            # Greedy: server default is temperature 0.6 sampling, which makes
+            # scores non-reproducible; the Kaggle tracks score greedy (do_sample=False /
+            # temperature 0.0), so this keeps local and Kaggle numbers comparable.
             "messages": [{"role": "user", "content": prompt}],
+            "temperature": 0.0,
         }
         res = http_json(
             f"{self.base}/v1/chat/completions",

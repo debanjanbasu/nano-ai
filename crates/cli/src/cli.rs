@@ -6,7 +6,7 @@ use std::io::Write as _;
 use std::path::PathBuf;
 
 use console::{Style, Term};
-use nano_engine::model::NanoEngine;
+use nano_engine::model::{NanoEngine, WIDTH};
 use nano_engine::sampler::SamplingParams;
 use syntect::easy::HighlightLines;
 use syntect::highlighting::ThemeSet;
@@ -496,7 +496,7 @@ pub async fn run_embed(args: &[String]) -> nano_engine::Result<()> {
     };
     let vec = tokio::task::spawn_blocking(move || -> nano_engine::Result<Vec<f32>> {
         let mut engine = NanoEngine::open(&model_path)?;
-        engine.embed(&text, &images, 2048)
+        engine.embed(&text, &images, WIDTH)
     })
     .await
     .map_err(|e| nano_engine::Error::InvalidArgument(format!("yowie embed join: {e}")))??;

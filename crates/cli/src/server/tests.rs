@@ -67,8 +67,8 @@ fn parse_with(extra: serde_json::Value) -> Result<ChatInput, &'static str> {
 #[test]
 fn chat_body_validation() {
     // `max_tokens` / `max_completion_tokens`: a valid positive integer
-    // caps generation; absent or malformed values fall back to
-    // DEFAULT_MAX_NEW_TOKENS instead of erroring.
+    // caps generation; absent or malformed values are uncapped
+    // (`usize::MAX`, engine-bounded at the context window), not errors.
     for fallback in [
         serde_json::json!({"max_tokens": -1}),
         serde_json::json!({"max_tokens": 1.5}),
@@ -80,7 +80,7 @@ fn chat_body_validation() {
     ] {
         assert_eq!(
             parse_with(fallback).unwrap().params.max_new_tokens,
-            DEFAULT_MAX_NEW_TOKENS
+            usize::MAX
         );
     }
     assert_eq!(

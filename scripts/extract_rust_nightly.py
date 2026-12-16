@@ -3,10 +3,10 @@
 `std`/`core`/`alloc`/`portable-simd` APIs directly from the local `rust-src` sysroot.
 
 Outputs:
-  - `.amp/in/rust_nightly_sft.jsonl`: verified Q&A / code-completion SFT pairs covering newly
+  - `scripts/fixtures/rust_nightly_sft.jsonl`: verified Q&A / code-completion SFT pairs covering newly
     stabilized and active nightly `#[unstable]` APIs with exact signatures,
     stability/feature gates, doc explanations, and real doctest snippets.
-  - `.amp/in/rust_nightly_bench.json`: held-out 20-item bleeding-edge Rust nightly
+  - `scripts/fixtures/rust_nightly_bench.json`: held-out 20-item bleeding-edge Rust nightly
     API benchmark (each verifiable directly against the installed `rustc`).
 """
 
@@ -213,8 +213,8 @@ def format_sft_pair(r: dict[str, Any]) -> dict[str, Any]:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--sft-out", type=pathlib.Path, default=pathlib.Path(".amp/in/rust_nightly_sft.jsonl"))
-    ap.add_argument("--bench-out", type=pathlib.Path, default=pathlib.Path(".amp/in/rust_nightly_bench.json"))
+    ap.add_argument("--sft-out", type=pathlib.Path, default=pathlib.Path("scripts/fixtures/rust_nightly_sft.jsonl"))
+    ap.add_argument("--bench-out", type=pathlib.Path, default=pathlib.Path("scripts/fixtures/rust_nightly_bench.json"))
     ap.add_argument("--max-unstable", type=int, default=650)
     args = ap.parse_args()
 
